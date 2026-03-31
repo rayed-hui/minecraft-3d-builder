@@ -1,17 +1,31 @@
 import tkinter as tk
 
 import customtkinter
+import numpy
 from PIL import Image, ImageTk
+
+THEME = {
+    "panel": "#181818",
+    "card": "#1f1f1f",
+    "line": "#4d4d4d",
+    "text": "#fffaf0",
+    "muted": "#bcccdc",
+    "subtle": "#708090",
+    "accent": "#ffb38a",
+    "accent_hover": "#ffd7b5",
+    "soft": "#fffff0",
+    "pin": "#ff8a80",
+}
 
 
 class MapCanvas(customtkinter.CTkFrame):
     def __init__(self, master, coordinate_callback=None, **kwargs):
-        super().__init__(master, fg_color="#131821", corner_radius=18, **kwargs)
+        super().__init__(master, fg_color=THEME["panel"], corner_radius=20, **kwargs)
         self.coordinate_callback = coordinate_callback
 
         self.canvas = tk.Canvas(
             self,
-            bg="#0f141d",
+            bg=THEME["card"],
             highlightthickness=0,
             bd=0,
             relief="flat",
@@ -38,6 +52,16 @@ class MapCanvas(customtkinter.CTkFrame):
         self.preview_item = None
         self._pan_start = None
 
+        # Hover coordinate tracking
+        self._hover_world_x = None
+        self._hover_world_z = None
+        self._status_items = []
+
+        # Build preview overlay
+        self._preview_source = None
+        self._preview_photo = None
+        self._preview_canvas_item = None
+
         self.canvas.bind("<Configure>", self._on_resize)
         self.canvas.bind("<MouseWheel>", self._on_mousewheel)
         self.canvas.bind("<Button-4>", self._on_mousewheel)
@@ -46,6 +70,7 @@ class MapCanvas(customtkinter.CTkFrame):
         self.canvas.bind("<ButtonPress-3>", self._start_pan)
         self.canvas.bind("<B3-Motion>", self._perform_pan)
         self.canvas.bind("<ButtonRelease-3>", self._end_pan)
+        self.canvas.bind("<Motion>", self._on_mouse_motion)
 
         self._draw_placeholder()
 
@@ -71,10 +96,27 @@ class MapCanvas(customtkinter.CTkFrame):
         self.preview_resolution = int(resolution)
         self._redraw_overlays()
 
+    def set_preview_source(self, pil_image):
+        """Set a source image for the build preview overlay on the map."""
+        self._preview_source = pil_image
+        self._redraw_overlays()
+
+    def clear_preview_source(self):
+        """Remove the build preview overlay."""
+        self._preview_source = None
+        self._preview_photo = None
+        if self._preview_canvas_item is not None:
+            self.canvas.delete(self._preview_canvas_item)
+            self._preview_canvas_item = None
+
     def clear(self):
         self.selected_world_x = None
         self.selected_world_z = None
         self._remove_overlays()
+
+    # ------------------------------------------------------------------
+    # Placeholder
+    # ------------------------------------------------------------------
 
     def _draw_placeholder(self):
         self.canvas.delete("all")
@@ -84,9 +126,13 @@ class MapCanvas(customtkinter.CTkFrame):
             width / 2,
             height / 2,
             text="Load a world to render its terrain map",
-            fill="#5f6b7a",
+            fill=THEME["muted"],
             font=("Segoe UI", 14),
         )
+
+    # ------------------------------------------------------------------
+    # Input handlers
+    # ------------------------------------------------------------------
 
     def _on_resize(self, _event):
         if self.original_image is None:
@@ -150,6 +196,31 @@ class MapCanvas(customtkinter.CTkFrame):
         if self.coordinate_callback:
             self.coordinate_callback(self.selected_world_x, self.selected_world_z)
 
+    def _on_mouse_motion(self, event):
+        if self.original_image is None:
+            self._hover_world_x = None
+            self._hover_world_z = None
+            self._draw_status_bar()
+            return
+
+        image_x = (event.x - self.pan_x) / self.zoom
+        image_y = (event.y - self.pan_y) / self.zoom
+
+        if (0 <= image_x < self.original_image.width
+                and 0 <= image_y < self.original_image.height
+                and self.scale_x > 0 and self.scale_z > 0):
+            self._hover_world_x = self.origin_x + int(image_x / self.scale_x)
+            self._hover_world_z = self.origin_z + int(image_y / self.scale_z)
+        else:
+            self._hover_world_x = None
+            self._hover_world_z = None
+
+        self._draw_status_bar()
+
+    # ------------------------------------------------------------------
+    # Drawing
+    # ------------------------------------------------------------------
+
     def _redraw(self):
         self.canvas.delete("all")
         if self.original_image is None:
@@ -158,7 +229,8 @@ class MapCanvas(customtkinter.CTkFrame):
 
         display_width = max(1, int(round(self.original_image.width * self.zoom)))
         display_height = max(1, int(round(self.original_image.height * self.zoom)))
-        display_image = self.original_image.resize((display_width, display_height), Image.NEAREST)
+        resample = Image.BILINEAR if self.zoom < 1.0 else Image.NEAREST
+        display_image = self.original_image.resize((display_width, display_height), resample)
         self.photo_image = ImageTk.PhotoImage(display_image)
         self.image_item = self.canvas.create_image(
             self.pan_x,
@@ -167,6 +239,7 @@ class MapCanvas(customtkinter.CTkFrame):
             image=self.photo_image,
         )
         self._redraw_overlays()
+        self._draw_status_bar()
 
     def _remove_overlays(self):
         for item in self.pin_items:
@@ -176,6 +249,10 @@ class MapCanvas(customtkinter.CTkFrame):
         if self.preview_item is not None:
             self.canvas.delete(self.preview_item)
             self.preview_item = None
+
+        if self._preview_canvas_item is not None:
+            self.canvas.delete(self._preview_canvas_item)
+            self._preview_canvas_item = None
 
     def _redraw_overlays(self):
         self._remove_overlays()
@@ -189,41 +266,94 @@ class MapCanvas(customtkinter.CTkFrame):
 
         preview_width = max(1.0, self.preview_resolution * self.scale_x * self.zoom)
         preview_height = max(1.0, self.preview_resolution * self.scale_z * self.zoom)
-        self.preview_item = self.canvas.create_rectangle(
+
+        # Build preview image overlay
+        if self._preview_source is not None:
+            pw = max(1, int(preview_width))
+            ph = max(1, int(preview_height))
+            if pw >= 4 and ph >= 4:
+                try:
+                    resized = self._preview_source.convert("RGBA").resize(
+                        (pw, ph), Image.NEAREST
+                    )
+                    arr = numpy.array(resized)
+                    arr[:, :, 3] = numpy.minimum(arr[:, :, 3], 150)
+                    blended = Image.fromarray(arr, "RGBA")
+                    self._preview_photo = ImageTk.PhotoImage(blended)
+                    self._preview_canvas_item = self.canvas.create_image(
+                        center_x, center_y,
+                        anchor="nw",
+                        image=self._preview_photo,
+                    )
+                except Exception:
+                    pass
+
+        # Selection rectangle
+            self.preview_item = self.canvas.create_rectangle(
             center_x,
             center_y,
             center_x + preview_width,
             center_y + preview_height,
-            fill="#3b82f6",
-            stipple="gray25",
-            outline="#60a5fa",
+            fill="" if self._preview_source else THEME["accent"],
+            stipple="" if self._preview_source else "gray25",
+            outline=THEME["accent_hover"],
             width=2,
         )
 
+        # Pin / crosshair
         self.pin_items = [
             self.canvas.create_line(
-                center_x - 10,
-                center_y,
-                center_x + 10,
-                center_y,
-                fill="#ef4444",
-                width=2,
+                center_x - 10, center_y,
+                center_x + 10, center_y,
+                fill=THEME["pin"], width=2,
             ),
             self.canvas.create_line(
-                center_x,
-                center_y - 10,
-                center_x,
-                center_y + 10,
-                fill="#ef4444",
-                width=2,
+                center_x, center_y - 10,
+                center_x, center_y + 10,
+                fill=THEME["pin"], width=2,
             ),
             self.canvas.create_oval(
-                center_x - 6,
-                center_y - 6,
-                center_x + 6,
-                center_y + 6,
-                fill="#ef4444",
-                outline="#fecaca",
-                width=2,
+                center_x - 6, center_y - 6,
+                center_x + 6, center_y + 6,
+                fill=THEME["pin"], outline=THEME["soft"], width=2,
             ),
         ]
+
+    # ------------------------------------------------------------------
+    # Status bar (hover coordinates + zoom level)
+    # ------------------------------------------------------------------
+
+    def _draw_status_bar(self):
+        for item in self._status_items:
+            self.canvas.delete(item)
+        self._status_items = []
+
+        if self.original_image is None:
+            return
+
+        canvas_width = max(self.canvas.winfo_width(), 1)
+        canvas_height = max(self.canvas.winfo_height(), 1)
+
+        bar_height = 26
+        bar_y = canvas_height - bar_height
+
+        bg = self.canvas.create_rectangle(
+            0, bar_y, canvas_width, canvas_height,
+            fill=THEME["line"], outline="",
+        )
+        self._status_items.append(bg)
+
+        if self._hover_world_x is not None:
+            coord_text = f"X: {self._hover_world_x}   Z: {self._hover_world_z}"
+        else:
+            coord_text = "Move cursor over map"
+
+        zoom_text = f"\u00d7{self.zoom:.1f}"
+        full_text = f"  {coord_text}   \u2502   Zoom: {zoom_text}"
+
+        txt = self.canvas.create_text(
+            8, bar_y + bar_height // 2,
+            text=full_text, fill=THEME["muted"], anchor="w",
+            font=("Segoe UI", 9),
+        )
+        self._status_items.append(txt)

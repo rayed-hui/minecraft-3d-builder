@@ -1,0 +1,9 @@
+@echo off
+echo Adding all changes...
+git add .
+echo Committing changes...
+git commit -m "Update from PC"
+echo Pushing to GitHub...
+git push origin HEAD
+echo Done!
+pause
