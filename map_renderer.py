@@ -74,22 +74,37 @@ class MapCanvas(customtkinter.CTkFrame):
 
         self._draw_placeholder()
 
-    def load_map(self, pil_image, scale_x, scale_z, origin_x, origin_z):
+    def load_map(self, pil_image, scale_x, scale_z, origin_x, origin_z, preserve_view=False):
+        previous_zoom = self.zoom
+        previous_pan_x = self.pan_x
+        previous_pan_y = self.pan_y
+        previous_selected_x = self.selected_world_x
+        previous_selected_z = self.selected_world_z
+
         self.original_image = pil_image.copy()
         self.scale_x = scale_x
         self.scale_z = scale_z
         self.origin_x = origin_x
         self.origin_z = origin_z
-        self.zoom = 1.0
-        self.selected_world_x = None
-        self.selected_world_z = None
         self._pan_start = None
 
-        self.update_idletasks()
-        canvas_width = max(self.canvas.winfo_width(), 1)
-        canvas_height = max(self.canvas.winfo_height(), 1)
-        self.pan_x = (canvas_width - pil_image.width) / 2
-        self.pan_y = (canvas_height - pil_image.height) / 2
+        if preserve_view and previous_zoom:
+            self.zoom = previous_zoom
+            self.pan_x = previous_pan_x
+            self.pan_y = previous_pan_y
+            self.selected_world_x = previous_selected_x
+            self.selected_world_z = previous_selected_z
+        else:
+            self.zoom = 1.0
+            self.selected_world_x = None
+            self.selected_world_z = None
+
+        if not preserve_view:
+            self.update_idletasks()
+            canvas_width = max(self.canvas.winfo_width(), 1)
+            canvas_height = max(self.canvas.winfo_height(), 1)
+            self.pan_x = (canvas_width - pil_image.width) / 2
+            self.pan_y = (canvas_height - pil_image.height) / 2
         self._redraw()
 
     def update_preview_size(self, resolution):

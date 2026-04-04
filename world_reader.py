@@ -6,9 +6,10 @@ import gc
 import hashlib
 import shutil
 import tempfile
+from collections import OrderedDict
 import amulet
 import numpy
-from PIL import Image
+from PIL import Image, ImageEnhance, ImageFilter
 
 REGION_PATTERN = re.compile(r"^r\.(-?\d+)\.(-?\d+)\.mca$")
 
@@ -21,12 +22,14 @@ def _cache_root():
 
 
 CACHE_ROOT = _cache_root()
-MAP_CACHE_VERSION = 4
+MAP_CACHE_VERSION = 6
 OUTPUT_SIZE_BY_MODE = {
     "Eco": 512,
     "Balanced": 720,
     "Peak": 960,
 }
+SESSION_MAP_CACHE_LIMIT = 3
+_SESSION_MAP_CACHE = OrderedDict()
 
 KIND_DEFAULT = 0
 KIND_WATER = 1
@@ -301,6 +304,28 @@ def get_world_bounds(world_path):
     )
 
 
+def _region_entries(world_path):
+    region_path = os.path.join(world_path, "region")
+    if not os.path.isdir(region_path):
+        raise RuntimeError("Could not find a region folder inside the selected world.")
+
+    entries = []
+    for file_name in sorted(os.listdir(region_path)):
+        match = REGION_PATTERN.match(file_name)
+        if not match:
+            continue
+        entries.append(
+            (
+                int(match.group(1)),
+                int(match.group(2)),
+                os.path.join(region_path, file_name),
+            )
+        )
+    if not entries:
+        raise RuntimeError("No .mca region files were found in the world's region folder.")
+    return entries
+
+
 def _world_signature(world_path):
     hasher = hashlib.sha1()
     # Do not include session.lock so live server worlds can reuse cached maps
@@ -323,47 +348,116 @@ def _world_signature(world_path):
     return hasher.hexdigest()
 
 
-def _cache_paths(world_path, performance_mode):
+def _world_cache_dir(world_path):
     os.makedirs(CACHE_ROOT, exist_ok=True)
-    key = hashlib.sha1(
-        f"{os.path.abspath(world_path)}|{performance_mode}|v{MAP_CACHE_VERSION}".encode("utf-8")
-    ).hexdigest()
+    key = hashlib.sha1(os.path.abspath(world_path).encode("utf-8")).hexdigest()
+    path = os.path.join(CACHE_ROOT, key)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _cache_paths(world_path, performance_mode):
+    world_cache_dir = _world_cache_dir(world_path)
     return (
-        os.path.join(CACHE_ROOT, f"{key}.png"),
-        os.path.join(CACHE_ROOT, f"{key}.json"),
+        os.path.join(world_cache_dir, f"map_{performance_mode}_v{MAP_CACHE_VERSION}.png"),
+        os.path.join(world_cache_dir, f"map_{performance_mode}_v{MAP_CACHE_VERSION}.json"),
     )
 
 
+def _region_cache_path(world_path, region_x, region_z):
+    world_cache_dir = _world_cache_dir(world_path)
+    return os.path.join(world_cache_dir, f"region_{region_x}_{region_z}_v{MAP_CACHE_VERSION}.npz")
+
+
+def _session_cache_key(world_path, performance_mode, signature):
+    return (os.path.abspath(world_path), performance_mode, signature, MAP_CACHE_VERSION)
+
+
+def _clone_cached_result(result):
+    image, scale_x, scale_z, origin_x, origin_z = result
+    return (image.copy(), scale_x, scale_z, origin_x, origin_z)
+
+
+def _load_session_cached_map(world_path, performance_mode, signature):
+    key = _session_cache_key(world_path, performance_mode, signature)
+    cached = _SESSION_MAP_CACHE.get(key)
+    if cached is None:
+        return None
+    _SESSION_MAP_CACHE.move_to_end(key)
+    return _clone_cached_result(cached)
+
+
+def _save_session_cached_map(world_path, performance_mode, signature, result):
+    key = _session_cache_key(world_path, performance_mode, signature)
+    _SESSION_MAP_CACHE[key] = _clone_cached_result(result)
+    _SESSION_MAP_CACHE.move_to_end(key)
+    while len(_SESSION_MAP_CACHE) > SESSION_MAP_CACHE_LIMIT:
+        _SESSION_MAP_CACHE.popitem(last=False)
+
+
+def _clear_session_cached_maps(world_path=None):
+    if world_path is None:
+        cleared = len(_SESSION_MAP_CACHE)
+        _SESSION_MAP_CACHE.clear()
+        return cleared
+
+    abs_world = os.path.abspath(world_path)
+    keys_to_remove = [key for key in _SESSION_MAP_CACHE if key[0] == abs_world]
+    for key in keys_to_remove:
+        _SESSION_MAP_CACHE.pop(key, None)
+    return len(keys_to_remove)
+
+
+def _region_signature(region_file_path):
+    stat = os.stat(region_file_path)
+    return f"{os.path.basename(region_file_path)}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
 def clear_cached_maps(world_path=None):
+    session_removed = _clear_session_cached_maps(world_path)
     if world_path:
         removed = 0
-        for performance_mode in OUTPUT_SIZE_BY_MODE:
-            image_path, meta_path = _cache_paths(world_path, performance_mode)
-            for path in (image_path, meta_path):
-                if os.path.isfile(path):
-                    try:
-                        os.remove(path)
-                        removed += 1
-                    except Exception:
-                        pass
-        return removed
+        world_cache_dir = _world_cache_dir(world_path)
+        for file_name in os.listdir(world_cache_dir):
+            path = os.path.join(world_cache_dir, file_name)
+            if os.path.isfile(path):
+                try:
+                    os.remove(path)
+                    removed += 1
+                except Exception:
+                    pass
+        try:
+            os.rmdir(world_cache_dir)
+        except Exception:
+            pass
+        return removed + session_removed
 
     if not os.path.isdir(CACHE_ROOT):
-        return 0
+        return session_removed
 
     removed = 0
-    for file_name in os.listdir(CACHE_ROOT):
-        path = os.path.join(CACHE_ROOT, file_name)
-        if os.path.isfile(path):
+    for entry_name in os.listdir(CACHE_ROOT):
+        path = os.path.join(CACHE_ROOT, entry_name)
+        if os.path.isdir(path):
+            try:
+                removed += sum(len(files) for _root, _dirs, files in os.walk(path))
+                shutil.rmtree(path, ignore_errors=True)
+            except Exception:
+                pass
+        elif os.path.isfile(path):
             try:
                 os.remove(path)
                 removed += 1
             except Exception:
                 pass
-    return removed
+    return removed + session_removed
 
 
 def _load_cached_map(world_path, performance_mode, signature):
+    session_cached = _load_session_cached_map(world_path, performance_mode, signature)
+    if session_cached is not None:
+        return session_cached
+
     image_path, meta_path = _cache_paths(world_path, performance_mode)
     if not (os.path.isfile(image_path) and os.path.isfile(meta_path)):
         return None
@@ -376,15 +470,42 @@ def _load_cached_map(world_path, performance_mode, signature):
 
         with Image.open(image_path) as cached:
             image = cached.convert("RGB")
-        return (
+        result = (
             image,
             float(meta["scale_x"]),
             float(meta["scale_z"]),
             int(meta["origin_x"]),
             int(meta["origin_z"]),
         )
+        _save_session_cached_map(world_path, performance_mode, signature, result)
+        return _clone_cached_result(result)
     except Exception:
         return None
+
+
+def _load_cached_region_tile(world_path, region_x, region_z, signature):
+    cache_path = _region_cache_path(world_path, region_x, region_z)
+    if not os.path.isfile(cache_path):
+        return None
+    try:
+        with numpy.load(cache_path, allow_pickle=False) as data:
+            if str(data["signature"]) != signature:
+                return None
+            colors = data["colors"].astype(numpy.uint8, copy=False)
+            heights = data["heights"].astype(numpy.int16, copy=False)
+            return colors, heights
+    except Exception:
+        return None
+
+
+def _save_cached_region_tile(world_path, region_x, region_z, signature, colors, heights):
+    cache_path = _region_cache_path(world_path, region_x, region_z)
+    numpy.savez_compressed(
+        cache_path,
+        signature=numpy.array(signature),
+        colors=colors.astype(numpy.uint8, copy=False),
+        heights=heights.astype(numpy.int16, copy=False),
+    )
 
 
 def _save_cached_map(world_path, performance_mode, signature, result):
@@ -401,14 +522,23 @@ def _save_cached_map(world_path, performance_mode, signature, result):
     image.save(image_path, format="PNG")
     with open(meta_path, "w", encoding="utf-8") as meta_file:
         json.dump(meta, meta_file)
+    _save_session_cached_map(world_path, performance_mode, signature, result)
 
 
 def _create_world_snapshot(world_path):
-    snapshot_dir = tempfile.mkdtemp(prefix="mcib_world_")
-    for file_name in ("level.dat", "session.lock", "level.dat_old"):
+    snapshot_parent = os.path.dirname(os.path.abspath(world_path)) or None
+    try:
+        snapshot_dir = tempfile.mkdtemp(prefix="mcib_world_", dir=snapshot_parent)
+    except Exception:
+        snapshot_dir = tempfile.mkdtemp(prefix="mcib_world_")
+
+    for file_name in ("level.dat", "level.dat_old"):
         source = os.path.join(world_path, file_name)
         if os.path.isfile(source):
-            shutil.copy2(source, os.path.join(snapshot_dir, file_name))
+            try:
+                shutil.copy2(source, os.path.join(snapshot_dir, file_name))
+            except Exception:
+                pass
 
     source_region = os.path.join(world_path, "region")
     target_region = os.path.join(snapshot_dir, "region")
@@ -421,7 +551,13 @@ def _create_world_snapshot(world_path):
         try:
             os.link(source, target)
         except Exception:
-            shutil.copy2(source, target)
+            try:
+                shutil.copy2(source, target)
+            except Exception:
+                # If a live server briefly locks a region file while writing,
+                # we leave that region out of the snapshot and let cached/live
+                # regions continue rendering instead of failing the whole load.
+                continue
     return snapshot_dir
 
 def _choose_dimension(level):
@@ -565,6 +701,104 @@ def _maybe_unload_level(level):
             pass
     gc.collect()
 
+
+def _polish_map_image(image):
+    """Reduce noisy terrain speckle while keeping coastlines and terrain edges crisp."""
+    try:
+        softened = image.filter(ImageFilter.MedianFilter(3))
+        softened = softened.filter(ImageFilter.ModeFilter(3))
+        polished = Image.blend(image, softened, 0.58)
+        polished = ImageEnhance.Color(polished).enhance(1.08)
+        polished = ImageEnhance.Contrast(polished).enhance(1.06)
+        polished = polished.filter(ImageFilter.UnsharpMask(radius=0.8, percent=135, threshold=4))
+        return polished
+    except Exception:
+        return image
+
+
+def _build_current_map_result(pixels, heights, scale_x, scale_z, origin_x, origin_z):
+    north_heights = numpy.roll(heights, shift=1, axis=1)
+    west_heights = numpy.roll(heights, shift=1, axis=0)
+
+    diff_n = heights - north_heights
+    diff_w = heights - west_heights
+    diff_n[:, 0] = 0
+    diff_w[0, :] = 0
+
+    valid_shading = (heights != -2000) & (north_heights != -2000) & (west_heights != -2000)
+    diff_n[~valid_shading] = 0
+    diff_w[~valid_shading] = 0
+
+    total_slope = diff_n + diff_w
+    slope_up = total_slope > 0
+    slope_down = total_slope < 0
+
+    shaded_pixels = pixels.astype(numpy.float32)
+    up_mult = 1.0 + numpy.minimum(total_slope[slope_up] * 0.08, 0.25)
+    shaded_pixels[slope_up] *= up_mult[:, None]
+
+    down_mult = 1.0 + numpy.maximum(total_slope[slope_down] * 0.08, -0.40)
+    shaded_pixels[slope_down] *= down_mult[:, None]
+
+    ao = numpy.clip((total_slope * -1), 0, 5) * 0.02
+    shaded_pixels *= (1.0 - ao[:, :, None])
+
+    shaded_pixels = numpy.clip(shaded_pixels, 0, 255).astype(numpy.uint8)
+    return (
+        _polish_map_image(Image.fromarray(numpy.transpose(shaded_pixels, (1, 0, 2)))),
+        scale_x,
+        scale_z,
+        origin_x,
+        origin_z,
+    )
+
+
+def _render_region_tile(
+    level,
+    dimension,
+    region_x,
+    region_z,
+    custom_atlas=None,
+    progress_callback=None,
+    progress_start=0,
+    progress_total=0,
+):
+    custom_atlas = custom_atlas or {}
+    tile_colors = numpy.full((512, 512, 3), 17, dtype=numpy.uint8)
+    tile_heights = numpy.full((512, 512), -2000, dtype=numpy.int16)
+
+    base_chunk_x = region_x * 32
+    base_chunk_z = region_z * 32
+
+    for local_chunk_z in range(32):
+        chunk_z = base_chunk_z + local_chunk_z
+        z0 = local_chunk_z * 16
+        z1 = z0 + 16
+        for local_chunk_x in range(32):
+            chunk_x = base_chunk_x + local_chunk_x
+            try:
+                if not level.has_chunk(chunk_x, chunk_z, dimension):
+                    continue
+            except Exception:
+                continue
+
+            try:
+                chunk = level.get_chunk(chunk_x, chunk_z, dimension)
+                chunk_colors, chunk_heights = _top_colors_for_chunk(chunk, chunk_x, chunk_z, custom_atlas)
+            except Exception:
+                continue
+
+            x0 = local_chunk_x * 16
+            x1 = x0 + 16
+            tile_colors[x0:x1, z0:z1] = chunk_colors
+            tile_heights[x0:x1, z0:z1] = chunk_heights.astype(numpy.int16, copy=False)
+
+        if progress_callback is not None and progress_total:
+            completed = progress_start + (local_chunk_z + 1) * 32
+            progress_callback(min(completed, progress_total), progress_total)
+
+    return tile_colors, tile_heights
+
 def _stylize_chunk_surface(colors, heights, kinds, world_x_grid, world_z_grid, depths, water_is_top):
     styled = colors.astype(numpy.float32)
 
@@ -592,24 +826,24 @@ def _stylize_chunk_surface(colors, heights, kinds, world_x_grid, world_z_grid, d
 
     if water_mask.any():
         depth_factor = numpy.clip(depths.astype(numpy.float32) / 12.0, 0.0, 1.0)
-        ripples = 0.05 * macro + 0.06 * grain
+        ripples = 0.028 * macro + 0.018 * grain
         styled[water_mask, 2] *= 1.10 + depth_factor[water_mask] * 0.18
         styled[water_mask, 1] *= 0.95 + (1.0 - depth_factor[water_mask]) * 0.18
         styled[water_mask, 0] *= 0.90 + (1.0 - depth_factor[water_mask]) * 0.10
         styled[water_mask] *= (1.0 + ripples[water_mask])[:, None]
 
     if sand_mask.any():
-        styled[sand_mask, 0] *= 1.03 + grain[sand_mask] * 0.03
-        styled[sand_mask, 1] *= 1.02 + macro[sand_mask] * 0.03
-        styled[sand_mask, 2] *= 0.95 + grain[sand_mask] * 0.02
+        styled[sand_mask, 0] *= 1.025 + grain[sand_mask] * 0.015
+        styled[sand_mask, 1] *= 1.015 + macro[sand_mask] * 0.015
+        styled[sand_mask, 2] *= 0.968 + grain[sand_mask] * 0.01
 
     if grass_mask.any():
-        styled[grass_mask, 1] *= 1.03 + macro[grass_mask] * 0.05 + height_wave[grass_mask] * 0.04
-        styled[grass_mask, 0] *= 0.98 + grain[grass_mask] * 0.03
-        styled[grass_mask, 2] *= 0.94 + grain[grass_mask] * 0.02
+        styled[grass_mask, 1] *= 1.028 + macro[grass_mask] * 0.026 + height_wave[grass_mask] * 0.024
+        styled[grass_mask, 0] *= 0.988 + grain[grass_mask] * 0.012
+        styled[grass_mask, 2] *= 0.955 + grain[grass_mask] * 0.008
 
     if stone_mask.any():
-        styled[stone_mask] *= (0.94 + macro[stone_mask] * 0.05 + height_wave[stone_mask] * 0.06)[:, None]
+        styled[stone_mask] *= (0.955 + macro[stone_mask] * 0.026 + height_wave[stone_mask] * 0.045)[:, None]
         styled[stone_mask, 0] *= 1.02
         styled[stone_mask, 1] *= 1.01
 
@@ -760,12 +994,26 @@ def _top_colors_for_chunk(chunk, chunk_x, chunk_z, custom_atlas):
 
     return final_colors, top_solid_y
 
-def render_world_map(world_path, output_size=None, progress_callback=None, use_cache=True, performance_mode="Balanced"):
+def render_world_map(
+    world_path,
+    output_size=None,
+    progress_callback=None,
+    use_cache=True,
+    performance_mode="Balanced",
+    partial_callback=None,
+    interactive_chunk_target=12000,
+):
     level = None
     snapshot_dir = None
     signature = None
     try:
-        min_region_x, max_region_x, min_region_z, max_region_z = get_world_bounds(world_path)
+        region_entries = _region_entries(world_path)
+        region_x_values = [entry[0] for entry in region_entries]
+        region_z_values = [entry[1] for entry in region_entries]
+        min_region_x = min(region_x_values)
+        max_region_x = max(region_x_values)
+        min_region_z = min(region_z_values)
+        max_region_z = max(region_z_values)
         performance_mode = performance_mode if performance_mode in OUTPUT_SIZE_BY_MODE else "Balanced"
         output_size = output_size or OUTPUT_SIZE_BY_MODE[performance_mode]
         signature = _world_signature(world_path)
@@ -778,53 +1026,14 @@ def render_world_map(world_path, output_size=None, progress_callback=None, use_c
                     progress_callback(1, 1)
                 return cached
 
-        try:
-            level = amulet.load_level(world_path)
-        except Exception:
-            snapshot_dir = _create_world_snapshot(world_path)
-            level = amulet.load_level(snapshot_dir)
+        snapshot_dir = _create_world_snapshot(world_path)
+        level = amulet.load_level(snapshot_dir)
 
         dimension = _choose_dimension(level)
-        total_possible = max(1, (max_region_x - min_region_x + 1) * (max_region_z - min_region_z + 1) * 1024)
-        existing_chunks = 0
-        min_chunk_x = None
-        max_chunk_x = None
-        min_chunk_z = None
-        max_chunk_z = None
-
-        for scan_index, (chunk_x, chunk_z) in enumerate(
-            _iter_region_chunk_coords(min_region_x, max_region_x, min_region_z, max_region_z),
-            start=1,
-        ):
-            try:
-                exists = level.has_chunk(chunk_x, chunk_z, dimension)
-            except Exception:
-                exists = False
-
-            if exists:
-                existing_chunks += 1
-                if min_chunk_x is None or chunk_x < min_chunk_x:
-                    min_chunk_x = chunk_x
-                if max_chunk_x is None or chunk_x > max_chunk_x:
-                    max_chunk_x = chunk_x
-                if min_chunk_z is None or chunk_z < min_chunk_z:
-                    min_chunk_z = chunk_z
-                if max_chunk_z is None or chunk_z > max_chunk_z:
-                    max_chunk_z = chunk_z
-
-            if progress_callback and (scan_index == total_possible or scan_index % 128 == 0):
-                progress_callback(scan_index, total_possible)
-
-            if scan_index % 1024 == 0:
-                _maybe_unload_level(level)
-
-        if existing_chunks == 0 or min_chunk_x is None or min_chunk_z is None:
-            raise RuntimeError("No chunks were found in the selected world.")
-
-        origin_x = min_chunk_x * 16
-        origin_z = min_chunk_z * 16
-        world_width = (max_chunk_x - min_chunk_x + 1) * 16
-        world_depth = (max_chunk_z - min_chunk_z + 1) * 16
+        origin_x = min_region_x * 512
+        origin_z = min_region_z * 512
+        world_width = (max_region_x - min_region_x + 1) * 512
+        world_depth = (max_region_z - min_region_z + 1) * 512
 
         max_dimension = max(world_width, world_depth)
         if max_dimension <= output_size:
@@ -844,84 +1053,106 @@ def render_world_map(world_path, output_size=None, progress_callback=None, use_c
 
         pixels = numpy.full((render_width, render_height, 3), 17, dtype=numpy.uint8)
         heights = numpy.full((render_width, render_height), -2000, dtype=numpy.int16)
-        total_chunks = existing_chunks
+        total_chunks = max(1, len(region_entries) * 1024)
 
         if progress_callback:
             progress_callback(0, total_chunks)
 
-        local_x = numpy.broadcast_to(numpy.arange(16, dtype=numpy.int32)[:, None], (16, 16))
-        local_z = numpy.broadcast_to(numpy.arange(16, dtype=numpy.int32)[None, :], (16, 16))
+        chunk_progress = 0
+        partial_target = max(2048, min(total_chunks, int(interactive_chunk_target)))
+        next_partial_update = partial_target
+        partial_sent = False
+        for region_index, (region_x, region_z, region_path) in enumerate(region_entries, start=1):
+            region_signature = _region_signature(region_path)
+            cached_tile = _load_cached_region_tile(world_path, region_x, region_z, region_signature) if use_cache else None
 
-        chunk_index = 0
-        for chunk_x, chunk_z in _iter_region_chunk_coords(min_region_x, max_region_x, min_region_z, max_region_z):
-            try:
-                if not level.has_chunk(chunk_x, chunk_z, dimension):
-                    continue
-            except Exception:
-                continue
+            if cached_tile is not None:
+                region_colors, region_heights = cached_tile
+                chunk_progress = min(total_chunks, region_index * 1024)
+                if progress_callback:
+                    progress_callback(chunk_progress, total_chunks)
+            else:
+                region_start = (region_index - 1) * 1024
+                region_colors, region_heights = _render_region_tile(
+                    level,
+                    dimension,
+                    region_x,
+                    region_z,
+                    {},
+                    progress_callback=progress_callback,
+                    progress_start=region_start,
+                    progress_total=total_chunks,
+                )
+                if use_cache:
+                    _save_cached_region_tile(
+                        world_path,
+                        region_x,
+                        region_z,
+                        region_signature,
+                        region_colors,
+                        region_heights,
+                    )
 
-            chunk_index += 1
-            start_x = chunk_x * 16
-            start_z = chunk_z * 16
+            start_x = region_x * 512
+            start_z = region_z * 512
+            region_px0 = max(0, min(render_width - 1, int(round((start_x - origin_x) * scale_x))))
+            region_pz0 = max(0, min(render_height - 1, int(round((start_z - origin_z) * scale_z))))
+            region_px1 = max(region_px0 + 1, min(render_width, int(round(((start_x + 512) - origin_x) * scale_x))))
+            region_pz1 = max(region_pz0 + 1, min(render_height, int(round(((start_z + 512) - origin_z) * scale_z))))
+            region_render_width = region_px1 - region_px0
+            region_render_height = region_pz1 - region_pz0
 
-            try:
-                chunk = level.get_chunk(chunk_x, chunk_z, dimension)
-                chunk_colors, chunk_heights = _top_colors_for_chunk(chunk, chunk_x, chunk_z, {})
-            except Exception:
-                chunk_colors = numpy.full((16, 16, 3), 100, dtype=numpy.uint8)
-                chunk_heights = numpy.full((16, 16), -2000, dtype=numpy.int32)
+            if region_render_width == 512 and region_render_height == 512:
+                target_colors = region_colors
+                target_heights = region_heights
+            else:
+                color_image = Image.fromarray(numpy.transpose(region_colors, (1, 0, 2)))
+                resample = Image.BICUBIC if performance_mode != "Peak" else Image.LANCZOS
+                resized_colors = color_image.resize((region_render_width, region_render_height), resample)
+                target_colors = numpy.transpose(numpy.array(resized_colors, dtype=numpy.uint8), (1, 0, 2))
 
-            world_x = start_x + local_x
-            world_z = start_z + local_z
-            pixel_x = numpy.clip(((world_x - origin_x) * scale_x).astype(numpy.int32), 0, render_width - 1)
-            pixel_z = numpy.clip(((world_z - origin_z) * scale_z).astype(numpy.int32), 0, render_height - 1)
+                height_image = Image.fromarray(region_heights.astype(numpy.float32), mode="F")
+                resized_heights = height_image.resize((region_render_width, region_render_height), Image.BILINEAR)
+                target_heights = numpy.transpose(
+                    numpy.rint(numpy.array(resized_heights, dtype=numpy.float32)).astype(numpy.int16),
+                    (1, 0),
+                )
 
-            current_heights = heights[pixel_x, pixel_z]
-            update_mask = chunk_heights >= current_heights
-            if update_mask.any():
-                pixels[pixel_x[update_mask], pixel_z[update_mask]] = chunk_colors[update_mask]
-                heights[pixel_x[update_mask], pixel_z[update_mask]] = chunk_heights[update_mask]
+            pixels[region_px0:region_px1, region_pz0:region_pz1] = target_colors
+            heights[region_px0:region_px1, region_pz0:region_pz1] = target_heights
 
-            if progress_callback and (chunk_index == total_chunks or chunk_index % 8 == 0):
-                progress_callback(chunk_index, total_chunks)
+            chunk_progress = min(total_chunks, region_index * 1024)
+            if progress_callback:
+                progress_callback(chunk_progress, total_chunks)
 
-            if chunk_index % 64 == 0:
-                _maybe_unload_level(level)
+            if partial_callback and (
+                (not partial_sent and chunk_progress >= partial_target)
+                or chunk_progress >= next_partial_update
+            ):
+                partial_sent = True
+                next_partial_update = min(total_chunks, chunk_progress + 4096)
+                partial_result = _build_current_map_result(
+                    pixels.copy(),
+                    heights.copy(),
+                    scale_x,
+                    scale_z,
+                    origin_x,
+                    origin_z,
+                )
+                partial_callback(partial_result, chunk_progress, total_chunks, False)
 
-        north_heights = numpy.roll(heights, shift=1, axis=1)
-        west_heights = numpy.roll(heights, shift=1, axis=0)
+            _maybe_unload_level(level)
 
-        diff_n = heights - north_heights
-        diff_w = heights - west_heights
-        diff_n[:, 0] = 0
-        diff_w[0, :] = 0
-
-        valid_shading = (heights != -2000) & (north_heights != -2000) & (west_heights != -2000)
-        diff_n[~valid_shading] = 0
-        diff_w[~valid_shading] = 0
-
-        total_slope = diff_n + diff_w
-        slope_up = total_slope > 0
-        slope_down = total_slope < 0
-
-        pixels = pixels.astype(numpy.float32)
-        up_mult = 1.0 + numpy.minimum(total_slope[slope_up] * 0.08, 0.25)
-        pixels[slope_up] *= up_mult[:, None]
-
-        down_mult = 1.0 + numpy.maximum(total_slope[slope_down] * 0.08, -0.40)
-        pixels[slope_down] *= down_mult[:, None]
-
-        ao = numpy.clip((total_slope * -1), 0, 5) * 0.02
-        pixels *= (1.0 - ao[:, :, None])
-
-        pixels = numpy.clip(pixels, 0, 255).astype(numpy.uint8)
-        result = (
-            Image.fromarray(numpy.transpose(pixels, (1, 0, 2))),
+        result = _build_current_map_result(
+            pixels,
+            heights,
             scale_x,
             scale_z,
             origin_x,
             origin_z,
         )
+        if partial_callback:
+            partial_callback(result, total_chunks, total_chunks, True)
         if use_cache and signature:
             _save_cached_map(world_path, performance_mode, signature, result)
         return result

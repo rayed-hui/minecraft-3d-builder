@@ -1,4 +1,5 @@
 ﻿import os
+import json
 import threading
 import tkinter as tk
 from collections import Counter
@@ -44,6 +45,32 @@ THEME = {
     "error": "#ff9a9a",
     "warning": "#ffd27a",
 }
+
+APP_DATA_DIR = os.path.dirname(CACHE_ROOT)
+APP_STATE_PATH = os.path.join(APP_DATA_DIR, "state.json")
+WORLD_MIN_Y = -64
+WORLD_MAX_Y = 319
+
+
+def _load_saved_state():
+    try:
+        if os.path.isfile(APP_STATE_PATH):
+            with open(APP_STATE_PATH, "r", encoding="utf-8") as state_file:
+                data = json.load(state_file)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_saved_state(data):
+    try:
+        os.makedirs(APP_DATA_DIR, exist_ok=True)
+        with open(APP_STATE_PATH, "w", encoding="utf-8") as state_file:
+            json.dump(data, state_file, indent=2)
+    except Exception:
+        pass
 
 
 def _prepare_build_placements(
@@ -100,6 +127,9 @@ class MCImageBuilderApp(customtkinter.CTk):
         self.world_loaded = False
         self.selected_x = None
         self.selected_z = None
+        self.app_state = _load_saved_state()
+        self.recent_worlds = [path for path in self.app_state.get("recent_worlds", []) if isinstance(path, str)]
+        self.recent_assets = [path for path in self.app_state.get("recent_assets", []) if isinstance(path, str)]
         self.current_resolution = 64
         self.source_type = "Image"
         self.build_style = "Flat"
@@ -110,15 +140,22 @@ class MCImageBuilderApp(customtkinter.CTk):
         self._resolution_adjusting = False
         self._height_adjusting = False
         self.thumbnail_ctk_image = None
-        self.build_rotation = "N"
-        self.build_mirror = False
+        self.build_rotation = self.app_state.get("build_rotation", "N")
+        self.build_mirror = bool(self.app_state.get("build_mirror", False))
         self.last_build_bbox = None
-        self.use_dithering = True
-        self.performance_mode = "Balanced"
-        self.use_map_cache = True
-        self.stabilize_gravity = True
-        self.model_detail_mode = "Auto"
+        self.use_dithering = bool(self.app_state.get("use_dithering", True))
+        self.performance_mode = self.app_state.get("performance_mode", "Balanced")
+        if self.performance_mode not in {"Eco", "Balanced", "Peak"}:
+            self.performance_mode = "Balanced"
+        self.use_map_cache = bool(self.app_state.get("use_map_cache", True))
+        self.stabilize_gravity = bool(self.app_state.get("stabilize_gravity", True))
+        self.model_detail_mode = self.app_state.get("model_detail_mode", "Auto")
+        if self.model_detail_mode not in {"Auto", "Fast", "Detailed"}:
+            self.model_detail_mode = "Auto"
         self._closing = False
+        self._last_world_render = None
+        self._last_world_render_mode = None
+        self._last_world_render_path = None
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -199,6 +236,7 @@ class MCImageBuilderApp(customtkinter.CTk):
         self._set_connection_status("gray")
         self._update_resolution_labels()
         self._refresh_asset_ui()
+        self._refresh_recent_lists()
         self._update_build_button_state()
 
     def _safe_after(self, callback):
@@ -291,6 +329,38 @@ class MCImageBuilderApp(customtkinter.CTk):
         self.world_name_label = self._small_label(self.world_section, "No world selected")
         self.world_name_label.pack(anchor="w", fill="x", pady=(8, 0))
 
+        world_tools = customtkinter.CTkFrame(self.world_section, fg_color="transparent")
+        world_tools.pack(fill="x", pady=(10, 0))
+        world_tools.grid_columnconfigure(0, weight=1)
+        world_tools.grid_columnconfigure(1, weight=1)
+
+        self.open_world_folder_button = customtkinter.CTkButton(
+            world_tools,
+            text="Open World Folder",
+            height=34,
+            fg_color=THEME["card_alt"],
+            hover_color=THEME["input"],
+            text_color=THEME["text"],
+            command=self._open_current_world_folder,
+        )
+        self.open_world_folder_button.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        self.reload_world_button = customtkinter.CTkButton(
+            world_tools,
+            text="Reload Last World",
+            height=34,
+            fg_color=THEME["card_alt"],
+            hover_color=THEME["input"],
+            text_color=THEME["text"],
+            command=self._reload_last_world,
+        )
+        self.reload_world_button.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
+        self.recent_worlds_title = self._small_label(self.world_section, "Recent worlds", color=THEME["subtle"])
+        self.recent_worlds_title.pack(anchor="w", pady=(10, 0))
+        self.recent_worlds_frame = customtkinter.CTkFrame(self.world_section, fg_color="transparent")
+        self.recent_worlds_frame.pack(fill="x", pady=(6, 0))
+
         self.world_rendering_label = self._small_label(
             self.world_section,
             "Rendering map...",
@@ -348,6 +418,38 @@ class MCImageBuilderApp(customtkinter.CTk):
         self.image_name_label = self._small_label(self.image_section, "No image selected")
         self.image_name_label.pack(anchor="w", fill="x", pady=(8, 8))
         self.image_error_label = self._small_label(self.image_section, "", color=THEME["error"])
+
+        asset_tools = customtkinter.CTkFrame(self.image_section, fg_color="transparent")
+        asset_tools.pack(fill="x", pady=(0, 0))
+        asset_tools.grid_columnconfigure(0, weight=1)
+        asset_tools.grid_columnconfigure(1, weight=1)
+
+        self.open_asset_folder_button = customtkinter.CTkButton(
+            asset_tools,
+            text="Open Asset Folder",
+            height=34,
+            fg_color=THEME["card_alt"],
+            hover_color=THEME["input"],
+            text_color=THEME["text"],
+            command=self._open_current_asset_folder,
+        )
+        self.open_asset_folder_button.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        self.reload_asset_button = customtkinter.CTkButton(
+            asset_tools,
+            text="Reload Last Asset",
+            height=34,
+            fg_color=THEME["card_alt"],
+            hover_color=THEME["input"],
+            text_color=THEME["text"],
+            command=self._reload_last_asset,
+        )
+        self.reload_asset_button.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+
+        self.recent_assets_title = self._small_label(self.image_section, "Recent assets", color=THEME["subtle"])
+        self.recent_assets_title.pack(anchor="w", pady=(10, 0))
+        self.recent_assets_frame = customtkinter.CTkFrame(self.image_section, fg_color="transparent")
+        self.recent_assets_frame.pack(fill="x", pady=(6, 0))
 
         self.thumbnail_label = customtkinter.CTkLabel(
             self.image_section,
@@ -409,7 +511,7 @@ class MCImageBuilderApp(customtkinter.CTk):
         self.build_style_control.set(self.build_style)
 
         self.flat_options_frame = customtkinter.CTkFrame(self.image_section, fg_color="transparent")
-        self.dither_var = customtkinter.BooleanVar(value=True)
+        self.dither_var = customtkinter.BooleanVar(value=self.use_dithering)
         self.dither_check = customtkinter.CTkCheckBox(
             self.flat_options_frame,
             text="Floyd-Steinberg Dithering",
@@ -540,9 +642,9 @@ class MCImageBuilderApp(customtkinter.CTk):
             command=self._on_rotation_change,
         )
         self.rotation_control.pack(fill="x")
-        self.rotation_control.set("N")
+        self.rotation_control.set(self.build_rotation)
 
-        self.mirror_var = customtkinter.StringVar(value="off")
+        self.mirror_var = customtkinter.StringVar(value="on" if self.build_mirror else "off")
         self.mirror_check = customtkinter.CTkCheckBox(
             self.placement_section,
             text="Mirror (flip horizontal)",
@@ -632,7 +734,31 @@ class MCImageBuilderApp(customtkinter.CTk):
         )
         self.performance_hint.pack(anchor="w", pady=(6, 0))
 
-        self.cache_var = customtkinter.StringVar(value="on")
+        customtkinter.CTkLabel(
+            self.settings_section,
+            text="Quick Presets",
+            text_color=THEME["text"],
+            font=customtkinter.CTkFont(size=14, weight="bold"),
+        ).pack(anchor="w", pady=(16, 4))
+
+        self.quick_preset_control = customtkinter.CTkSegmentedButton(
+            self.settings_section,
+            values=["Everyday", "Huge 3D", "Quality"],
+            selected_color=THEME["accent"],
+            unselected_color=THEME["card"],
+            selected_hover_color=THEME["accent_hover"],
+            command=self._apply_quick_preset,
+        )
+        self.quick_preset_control.pack(fill="x")
+        self.quick_preset_control.set("Everyday")
+
+        self.quick_preset_hint = self._small_label(
+            self.settings_section,
+            "Everyday keeps the app balanced, Huge 3D favors speed on large models, and Quality pushes visuals harder.",
+        )
+        self.quick_preset_hint.pack(anchor="w", pady=(6, 0))
+
+        self.cache_var = customtkinter.StringVar(value="on" if self.use_map_cache else "off")
         self.cache_check = customtkinter.CTkCheckBox(
             self.settings_section,
             text="Use cached terrain maps",
@@ -686,13 +812,24 @@ class MCImageBuilderApp(customtkinter.CTk):
         )
         self.cache_location_label.pack(anchor="w", pady=(6, 0))
 
+        self.open_cache_folder_button = customtkinter.CTkButton(
+            self.settings_section,
+            text="Open Cache Folder",
+            height=36,
+            fg_color=THEME["card_alt"],
+            hover_color=THEME["input"],
+            text_color=THEME["text"],
+            command=self._open_cache_folder,
+        )
+        self.open_cache_folder_button.pack(fill="x", pady=(10, 0))
+
         self.cache_status_label = self._small_label(
             self.settings_section,
             "",
             color=THEME["muted"],
         )
 
-        self.gravity_var = customtkinter.StringVar(value="on")
+        self.gravity_var = customtkinter.StringVar(value="on" if self.stabilize_gravity else "off")
         self.gravity_check = customtkinter.CTkCheckBox(
             self.settings_section,
             text="Stabilize falling blocks",
@@ -843,6 +980,126 @@ class MCImageBuilderApp(customtkinter.CTk):
             return value
         return f"...{value[-41:]}"
 
+    def _save_app_state(self):
+        _save_saved_state(
+            {
+                "recent_worlds": self.recent_worlds[:6],
+                "recent_assets": self.recent_assets[:6],
+                "performance_mode": self.performance_mode,
+                "use_map_cache": self.use_map_cache,
+                "stabilize_gravity": self.stabilize_gravity,
+                "model_detail_mode": self.model_detail_mode,
+                "use_dithering": self.use_dithering,
+                "build_rotation": self.build_rotation,
+                "build_mirror": self.build_mirror,
+            }
+        )
+
+    def _remember_recent(self, kind, path):
+        normalized = os.path.abspath(path)
+        target = self.recent_worlds if kind == "world" else self.recent_assets
+        if normalized in target:
+            target.remove(normalized)
+        target.insert(0, normalized)
+        del target[6:]
+        self._refresh_recent_lists()
+        self._save_app_state()
+
+    def _refresh_recent_lists(self):
+        self._refresh_recent_buttons(
+            self.recent_worlds_frame,
+            self.recent_worlds,
+            self._open_recent_world,
+            "No recent worlds yet.",
+        )
+        self._refresh_recent_buttons(
+            self.recent_assets_frame,
+            self.recent_assets,
+            self._open_recent_asset,
+            "No recent assets yet.",
+        )
+
+    def _refresh_recent_buttons(self, frame, items, callback, empty_text):
+        for child in frame.winfo_children():
+            child.destroy()
+
+        available_items = [path for path in items if os.path.exists(path)]
+        if not available_items:
+            self._small_label(frame, empty_text, color=THEME["muted"]).pack(anchor="w")
+            return
+
+        for path in available_items[:4]:
+            button = customtkinter.CTkButton(
+                frame,
+                text=self._truncate_path(os.path.basename(path) or path),
+                height=30,
+                anchor="w",
+                fg_color=THEME["card_alt"],
+                hover_color=THEME["input"],
+                text_color=THEME["text"],
+                command=lambda p=path: callback(p),
+            )
+            button.pack(fill="x", pady=(0, 6))
+
+    def _open_path_in_explorer(self, path):
+        target = path
+        if not target:
+            return
+        if not os.path.isdir(target):
+            target = os.path.dirname(target)
+        if not target or not os.path.exists(target):
+            return
+        try:
+            os.startfile(target)
+        except Exception as exc:
+            messagebox.showerror("Open Folder", f"Could not open the folder.\n\n{exc}")
+
+    def _open_current_world_folder(self):
+        if self.world_path:
+            self._open_path_in_explorer(self.world_path)
+
+    def _open_current_asset_folder(self):
+        if self.image_path:
+            self._open_path_in_explorer(self.image_path)
+
+    def _open_cache_folder(self):
+        self._open_path_in_explorer(CACHE_ROOT)
+
+    def _reload_last_world(self):
+        if self.recent_worlds:
+            self._open_recent_world(self.recent_worlds[0])
+
+    def _reload_last_asset(self):
+        if self.recent_assets:
+            self._open_recent_asset(self.recent_assets[0])
+
+    def _open_recent_world(self, path):
+        if not os.path.isdir(path):
+            self.cache_status_label.configure(
+                text="That world path no longer exists.",
+                text_color=THEME["warning"],
+            )
+            self._show_label(self.cache_status_label, pady=(8, 0))
+            return
+        self._pick_world_folder_execute(path)
+
+    def _asset_source_type_for_path(self, file_path):
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext in {".obj", ".glb", ".gltf", ".stl", ".blend", ".fbx"}:
+            return "3D Model"
+        return "Image"
+
+    def _open_recent_asset(self, path):
+        if not os.path.isfile(path):
+            self.image_error_label.configure(text="That asset path no longer exists.")
+            self._show_label(self.image_error_label)
+            return
+        desired_type = self._asset_source_type_for_path(path)
+        if desired_type != self.source_type:
+            self.source_type_control.set(desired_type)
+            self._on_source_type_change(desired_type)
+        self._load_asset_path(path)
+
     def _show_label(self, label, pady=(4, 0)):
         if not label.winfo_manager():
             label.pack(anchor="w", fill="x", pady=pady)
@@ -892,7 +1149,7 @@ class MCImageBuilderApp(customtkinter.CTk):
         footprint = self.current_resolution * self.current_resolution
         if self.source_type == "3D Model":
             self.total_blocks_label.configure(
-                text=f"Voxel model up to {self.current_resolution} blocks wide"
+                text=f"Voxel model up to {self.current_resolution} blocks on its longest side"
             )
         elif self.build_style in {"3D Relief", "3D Cake"}:
             self.total_blocks_label.configure(
@@ -1032,6 +1289,21 @@ class MCImageBuilderApp(customtkinter.CTk):
         self._pick_world_folder_execute(selected_folder)
 
     def _pick_world_folder_execute(self, selected_folder):
+        same_world = (
+            self.use_map_cache
+            and self.world_loaded
+            and self._last_world_render is not None
+            and self._last_world_render_mode == self.performance_mode
+            and self._last_world_render_path == os.path.abspath(selected_folder)
+        )
+        if same_world:
+            self.world_path = selected_folder
+            self.world_name_label.configure(
+                text=self._truncate_path(os.path.basename(selected_folder) or selected_folder)
+            )
+            self._on_world_rendered(selected_folder, self._clone_world_render(self._last_world_render))
+            return
+
         self.world_path = selected_folder
         self.world_loaded = False
         self.world_name_label.configure(
@@ -1061,11 +1333,18 @@ class MCImageBuilderApp(customtkinter.CTk):
             def progress_callback(current, total):
                 self._safe_after(lambda: self._update_world_progress(current, total))
 
+            def partial_callback(result, current, total, is_final):
+                self._safe_after(
+                    lambda r=result, c=current, t=total, done=is_final: self._on_world_partially_ready(r, c, t, done)
+                )
+
             result = render_world_map(
                 world_path,
                 progress_callback=progress_callback,
                 use_cache=self.use_map_cache,
                 performance_mode=self.performance_mode,
+                partial_callback=partial_callback,
+                interactive_chunk_target=12000,
             )
             self._safe_after(lambda: self._on_world_rendered(world_path, result))
         except Exception as exc:
@@ -1079,18 +1358,57 @@ class MCImageBuilderApp(customtkinter.CTk):
             text=f"Scanning chunks... {current} / {total} ({percent}%)"
         )
 
+    def _on_world_partially_ready(self, result, current, total, is_final):
+        image, scale_x, scale_z, origin_x, origin_z = result
+        preserve_view = self.world_loaded
+        self.map_canvas.load_map(
+            image,
+            scale_x,
+            scale_z,
+            origin_x,
+            origin_z,
+            preserve_view=preserve_view,
+        )
+        if not self.world_loaded:
+            self.world_loaded = True
+            self._hide_label(self.world_error_label)
+            self._show_label(self.world_loaded_label)
+            self.world_loaded_label.configure(
+                text="Partial map ready - remaining chunks loading in background",
+                text_color=THEME["warning"],
+            )
+            self._update_build_button_state()
+        if not is_final:
+            percent = int(round((current / total) * 100)) if total else 0
+            self.world_rendering_label.configure(
+                text=f"Map is usable now. Loading the rest in background... {percent}%"
+            )
+
     def _on_world_rendered(self, world_path, result):
         image, scale_x, scale_z, origin_x, origin_z = result
+        preserve_view = self.world_loaded
         self.world_path = world_path
         self.world_loaded = True
-        self.map_canvas.load_map(image, scale_x, scale_z, origin_x, origin_z)
+        self._last_world_render = self._clone_world_render(result)
+        self._last_world_render_mode = self.performance_mode
+        self._last_world_render_path = os.path.abspath(world_path)
+        self.map_canvas.load_map(
+            image,
+            scale_x,
+            scale_z,
+            origin_x,
+            origin_z,
+            preserve_view=preserve_view,
+        )
         self._hide_label(self.world_rendering_label)
         self._show_world_progress(False)
         self._hide_label(self.world_error_label)
         self._show_label(self.world_loaded_label)
+        self.world_loaded_label.configure(text="Loaded world", text_color=THEME["success"])
         self.world_button.configure(state="normal")
         self._set_connection_status("gray")
         self._update_build_button_state()
+        self._remember_recent("world", world_path)
 
     def _on_world_render_failed(self, error_message):
         self.world_loaded = False
@@ -1131,6 +1449,12 @@ class MCImageBuilderApp(customtkinter.CTk):
                     ("Icon", "*.ico"),
                 ],
             )
+        if not file_path:
+            return
+
+        self._load_asset_path(file_path)
+
+    def _load_asset_path(self, file_path):
         if not file_path:
             return
 
@@ -1187,6 +1511,7 @@ class MCImageBuilderApp(customtkinter.CTk):
             self._show_thumbnail(False)
         self._update_build_button_state()
         self._update_preview()
+        self._remember_recent("asset", file_path)
 
     def _on_resolution_change(self, value):
         if self._resolution_adjusting:
@@ -1368,7 +1693,13 @@ class MCImageBuilderApp(customtkinter.CTk):
                     raise RuntimeError("The 3D model produced no blocks to build.")
                 raise RuntimeError("The image contains no visible pixels to build.")
 
-            bbox = compute_bounding_box(placements, start_x, build_y, start_z)
+            adjusted_build_y, y_adjusted = self._fit_build_y_to_world(placements, build_y)
+            if y_adjusted:
+                self._safe_after(
+                    lambda original=build_y, adjusted=adjusted_build_y: self._on_build_y_auto_adjusted(original, adjusted)
+                )
+
+            bbox = compute_bounding_box(placements, start_x, adjusted_build_y, start_z)
             self._safe_after(lambda: self._on_build_prepared(total_blocks))
 
             def progress_callback(current, total):
@@ -1377,7 +1708,7 @@ class MCImageBuilderApp(customtkinter.CTk):
             placed_blocks = send_to_minecraft(
                 placements,
                 start_x,
-                build_y,
+                adjusted_build_y,
                 start_z,
                 progress_callback=progress_callback,
             )
@@ -1390,6 +1721,17 @@ class MCImageBuilderApp(customtkinter.CTk):
         self.build_status_label.configure(
             text=f"Placing 0 / {total_blocks} blocks...",
             text_color=THEME["accent"],
+        )
+
+    def _on_build_y_auto_adjusted(self, original_y, adjusted_y):
+        try:
+            self.y_entry.delete(0, "end")
+            self.y_entry.insert(0, str(adjusted_y))
+        except Exception:
+            pass
+        self.build_status_label.configure(
+            text=f"Adjusted Y from {original_y} to {adjusted_y} so the full model fits in world height.",
+            text_color=THEME["warning"],
         )
 
     def _update_processing_progress(self, progress, message):
@@ -1444,18 +1786,23 @@ class MCImageBuilderApp(customtkinter.CTk):
 
     def _on_rotation_change(self, value):
         self.build_rotation = value
+        self._save_app_state()
 
     def _on_mirror_toggle(self):
         self.build_mirror = self.mirror_var.get() == "on"
+        self._save_app_state()
 
     def _on_dither_toggle(self):
         self.use_dithering = self.dither_var.get()
+        self._save_app_state()
 
     def _on_performance_change(self, value):
         self.performance_mode = value
+        self._save_app_state()
 
     def _on_cache_toggle(self):
         self.use_map_cache = self.cache_var.get() == "on"
+        self._save_app_state()
 
     def _clear_current_world_cache(self):
         if not self.world_path:
@@ -1466,6 +1813,9 @@ class MCImageBuilderApp(customtkinter.CTk):
             self._show_label(self.cache_status_label, pady=(8, 0))
             return
         removed = clear_cached_maps(self.world_path)
+        self._last_world_render = None
+        self._last_world_render_mode = None
+        self._last_world_render_path = None
         self.cache_status_label.configure(
             text=f"Cleared {removed} cached file(s) for this world.",
             text_color=THEME["success"] if removed else THEME["muted"],
@@ -1474,6 +1824,9 @@ class MCImageBuilderApp(customtkinter.CTk):
 
     def _clear_all_world_cache(self):
         removed = clear_cached_maps()
+        self._last_world_render = None
+        self._last_world_render_mode = None
+        self._last_world_render_path = None
         self.cache_status_label.configure(
             text=f"Cleared {removed} cached file(s) from the terrain cache.",
             text_color=THEME["success"] if removed else THEME["muted"],
@@ -1482,9 +1835,67 @@ class MCImageBuilderApp(customtkinter.CTk):
 
     def _on_gravity_toggle(self):
         self.stabilize_gravity = self.gravity_var.get() == "on"
+        self._save_app_state()
 
     def _on_model_detail_change(self, value):
         self.model_detail_mode = value
+        self._save_app_state()
+
+    def _apply_quick_preset(self, value):
+        if value == "Huge 3D":
+            self.performance_mode = "Eco"
+            self.use_map_cache = True
+            self.stabilize_gravity = True
+            self.model_detail_mode = "Fast"
+            if self.source_type == "3D Model" and self.current_resolution > 384:
+                self.current_resolution = 384
+        elif value == "Quality":
+            self.performance_mode = "Peak"
+            self.use_map_cache = True
+            self.stabilize_gravity = True
+            self.model_detail_mode = "Detailed"
+            self.use_dithering = True
+        else:
+            self.performance_mode = "Balanced"
+            self.use_map_cache = True
+            self.stabilize_gravity = True
+            self.model_detail_mode = "Auto"
+
+        self.performance_control.set(self.performance_mode)
+        self.cache_var.set("on" if self.use_map_cache else "off")
+        self.gravity_var.set("on" if self.stabilize_gravity else "off")
+        self.model_detail_control.set(self.model_detail_mode)
+        self.dither_var.set(bool(self.use_dithering))
+        self._update_resolution_labels()
+        self._save_app_state()
+
+    @staticmethod
+    def _clone_world_render(result):
+        image, scale_x, scale_z, origin_x, origin_z = result
+        return (image.copy(), scale_x, scale_z, origin_x, origin_z)
+
+    @staticmethod
+    def _fit_build_y_to_world(placements, build_y):
+        min_offset = min(p[1] for p in placements)
+        max_offset = max(p[1] for p in placements)
+        build_min = build_y + min_offset
+        build_max = build_y + max_offset
+        world_span = WORLD_MAX_Y - WORLD_MIN_Y + 1
+        model_span = max_offset - min_offset + 1
+
+        if model_span > world_span:
+            raise RuntimeError(
+                f"The model is {model_span} blocks tall, which is taller than the Minecraft build height limit."
+            )
+
+        adjusted_y = build_y
+        if build_max > WORLD_MAX_Y:
+            adjusted_y -= build_max - WORLD_MAX_Y
+        if adjusted_y + min_offset < WORLD_MIN_Y:
+            adjusted_y += WORLD_MIN_Y - (adjusted_y + min_offset)
+
+        was_adjusted = adjusted_y != build_y
+        return adjusted_y, was_adjusted
 
     @staticmethod
     def _apply_transform(placements, rotation, mirror):

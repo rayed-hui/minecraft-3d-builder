@@ -54,15 +54,15 @@ def _build_commands(placements, start_x, build_y, start_z):
     """Convert placements into /fill + /setblock commands.
 
     Groups blocks by (y_offset, block), merges x-runs inside each z row,
-    then merges identical runs across adjacent z rows into 2D /fill rectangles.
+    merges identical runs across adjacent z rows into 2D rectangles,
+    then merges identical rectangles across adjacent y layers into 3D cuboids.
     """
     rows = defaultdict(lambda: defaultdict(list))
     for x_offset, y_offset, z_offset, block in placements:
         rows[(y_offset, block)][z_offset].append(x_offset)
 
-    commands = []
+    block_rectangles = defaultdict(lambda: defaultdict(list))
     for (y_offset, block), z_rows in sorted(rows.items()):
-        world_y = build_y + y_offset
         run_map = defaultdict(list)
 
         for z_offset, xs in z_rows.items():
@@ -83,23 +83,38 @@ def _build_commands(placements, start_x, build_y, start_z):
                 if z_offset == z_end + 1:
                     z_end = z_offset
                 else:
+                    block_rectangles[block][(run_start, run_end, z_start, z_end)].append(y_offset)
+                    z_start = z_end = z_offset
+            block_rectangles[block][(run_start, run_end, z_start, z_end)].append(y_offset)
+
+    commands = []
+    for block, rectangles in sorted(block_rectangles.items()):
+        for (run_start, run_end, z_start, z_end), y_values in sorted(rectangles.items()):
+            y_values.sort()
+            y_start = y_end = y_values[0]
+            for y_offset in y_values[1:]:
+                if y_offset == y_end + 1:
+                    y_end = y_offset
+                else:
                     _append_cmd(
                         commands,
                         start_x,
                         run_start,
                         run_end,
-                        world_y,
+                        build_y + y_start,
+                        build_y + y_end,
                         start_z + z_start,
                         start_z + z_end,
                         block,
                     )
-                    z_start = z_end = z_offset
+                    y_start = y_end = y_offset
             _append_cmd(
                 commands,
                 start_x,
                 run_start,
                 run_end,
-                world_y,
+                build_y + y_start,
+                build_y + y_end,
                 start_z + z_start,
                 start_z + z_end,
                 block,
@@ -108,13 +123,13 @@ def _build_commands(placements, start_x, build_y, start_z):
     return commands
 
 
-def _append_cmd(commands, start_x, run_start, run_end, world_y, world_z_start, world_z_end, block):
+def _append_cmd(commands, start_x, run_start, run_end, world_y_start, world_y_end, world_z_start, world_z_end, block):
     wx1 = start_x + run_start
     wx2 = start_x + run_end
-    if wx1 == wx2 and world_z_start == world_z_end:
-        commands.append(f"setblock {wx1} {world_y} {world_z_start} {block}")
+    if wx1 == wx2 and world_z_start == world_z_end and world_y_start == world_y_end:
+        commands.append(f"setblock {wx1} {world_y_start} {world_z_start} {block}")
     else:
-        commands.append(f"fill {wx1} {world_y} {world_z_start} {wx2} {world_y} {world_z_end} {block}")
+        commands.append(f"fill {wx1} {world_y_start} {world_z_start} {wx2} {world_y_end} {world_z_end} {block}")
 
 
 def _forceload_commands(chunk_set, action):

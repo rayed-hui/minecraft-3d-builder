@@ -223,6 +223,8 @@ BLOCK_MAP = [
     ((181, 141, 123), "minecraft:target"),
     ((254, 216, 63), "minecraft:sponge"),
     ((202, 193, 73), "minecraft:wet_sponge"),
+    ((229, 148, 29), "minecraft:honeycomb_block"),
+    ((234, 181, 59), "minecraft:honey_block"),
     ((181, 175, 144), "minecraft:melon"),
     ((226, 119, 21), "minecraft:pumpkin"),
 
@@ -285,6 +287,8 @@ _FOLIAGE_NAMES = [
 ]
 _FOLIAGE_INDICES = numpy.array([_NAME_TO_INDEX[name] for name in _FOLIAGE_NAMES if name in _NAME_TO_INDEX], dtype=numpy.int32)
 _MODEL_EXCLUDED_TOKENS = (
+    "glazed_terracotta",
+    "concrete_powder",
     "planks",
     "_log",
     "_wood",
@@ -315,6 +319,116 @@ _MODEL_INDICES = numpy.array(
         for index, name in enumerate(_PALETTE_NAMES)
         if not any(token in name for token in _MODEL_EXCLUDED_TOKENS)
     ],
+    dtype=numpy.int32,
+)
+_ARCHITECTURE_ALLOWED_TOKENS = ("_concrete", "_wool", "_terracotta", "_stained_glass")
+_ARCHITECTURE_EXTRA_NAMES = {
+    "minecraft:glass",
+    "minecraft:tinted_glass",
+    "minecraft:stone",
+    "minecraft:cobblestone",
+    "minecraft:andesite",
+    "minecraft:diorite",
+    "minecraft:deepslate",
+    "minecraft:cobbled_deepslate",
+    "minecraft:blackstone",
+    "minecraft:calcite",
+    "minecraft:quartz_block",
+    "minecraft:bone_block",
+    "minecraft:sandstone",
+    "minecraft:red_sandstone",
+    "minecraft:end_stone",
+    "minecraft:iron_block",
+    "minecraft:oak_leaves",
+    "minecraft:spruce_leaves",
+    "minecraft:birch_leaves",
+    "minecraft:jungle_leaves",
+    "minecraft:acacia_leaves",
+    "minecraft:dark_oak_leaves",
+}
+_ARCHITECTURE_INDICES = numpy.array(
+    [
+        index
+        for index, name in enumerate(_PALETTE_NAMES)
+        if (
+            (any(token in name for token in _ARCHITECTURE_ALLOWED_TOKENS) and "glazed_terracotta" not in name and "concrete_powder" not in name)
+            or name in _ARCHITECTURE_EXTRA_NAMES
+        )
+    ],
+    dtype=numpy.int32,
+)
+_CREATURE_ALLOWED_TOKENS = ("_concrete", "_wool", "_terracotta")
+_CREATURE_EXTRA_NAMES = {
+    "minecraft:honeycomb_block",
+    "minecraft:honey_block",
+    "minecraft:glass",
+    "minecraft:white_stained_glass",
+    "minecraft:light_gray_stained_glass",
+    "minecraft:gray_stained_glass",
+    "minecraft:black_stained_glass",
+    "minecraft:yellow_stained_glass",
+    "minecraft:orange_stained_glass",
+    "minecraft:brown_stained_glass",
+    "minecraft:light_blue_stained_glass",
+    "minecraft:cyan_stained_glass",
+    "minecraft:quartz_block",
+    "minecraft:bone_block",
+    "minecraft:iron_block",
+}
+_CREATURE_INDICES = numpy.array(
+    [
+        index
+        for index, name in enumerate(_PALETTE_NAMES)
+        if (
+            (any(token in name for token in _CREATURE_ALLOWED_TOKENS) and "glazed_terracotta" not in name and "concrete_powder" not in name)
+            or name in _CREATURE_EXTRA_NAMES
+        )
+    ],
+    dtype=numpy.int32,
+)
+_CHARACTER_EXTRA_NAMES = {
+    "minecraft:white_concrete",
+    "minecraft:orange_concrete",
+    "minecraft:magenta_concrete",
+    "minecraft:light_blue_concrete",
+    "minecraft:yellow_concrete",
+    "minecraft:pink_concrete",
+    "minecraft:gray_concrete",
+    "minecraft:light_gray_concrete",
+    "minecraft:cyan_concrete",
+    "minecraft:purple_concrete",
+    "minecraft:blue_concrete",
+    "minecraft:brown_concrete",
+    "minecraft:red_concrete",
+    "minecraft:black_concrete",
+    "minecraft:white_terracotta",
+    "minecraft:orange_terracotta",
+    "minecraft:pink_terracotta",
+    "minecraft:light_gray_terracotta",
+    "minecraft:gray_terracotta",
+    "minecraft:cyan_terracotta",
+    "minecraft:purple_terracotta",
+    "minecraft:blue_terracotta",
+    "minecraft:brown_terracotta",
+    "minecraft:red_terracotta",
+    "minecraft:black_terracotta",
+    "minecraft:terracotta",
+    "minecraft:white_wool",
+    "minecraft:pink_wool",
+    "minecraft:light_gray_wool",
+    "minecraft:gray_wool",
+    "minecraft:cyan_wool",
+    "minecraft:purple_wool",
+    "minecraft:blue_wool",
+    "minecraft:brown_wool",
+    "minecraft:red_wool",
+    "minecraft:black_wool",
+    "minecraft:quartz_block",
+    "minecraft:bone_block",
+    "minecraft:iron_block",
+}
+_CHARACTER_INDICES = numpy.array(
+    [index for index, name in enumerate(_PALETTE_NAMES) if name in _CHARACTER_EXTRA_NAMES],
     dtype=numpy.int32,
 )
 
@@ -366,6 +480,24 @@ def get_nearest_model_block(r, g, b):
     if 0.18 <= h <= 0.42 and s >= 0.22 and g >= r * 0.95 and g >= b * 0.95 and len(_FOLIAGE_INDICES):
         return _nearest_from_indices_hsv(r, g, b, _FOLIAGE_INDICES)
     return _nearest_from_indices_hsv(r, g, b, _MODEL_INDICES)
+
+
+@functools.lru_cache(maxsize=4096)
+def get_nearest_architecture_block(r, g, b):
+    h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+    if 0.18 <= h <= 0.42 and s >= 0.28 and v <= 0.72 and g >= r * 1.05 and g >= b * 1.05 and len(_FOLIAGE_INDICES):
+        return _nearest_from_indices_hsv(r, g, b, _FOLIAGE_INDICES)
+    return _nearest_from_indices_hsv(r, g, b, _ARCHITECTURE_INDICES)
+
+
+@functools.lru_cache(maxsize=4096)
+def get_nearest_creature_block(r, g, b):
+    return _nearest_from_indices_hsv(r, g, b, _CREATURE_INDICES)
+
+
+@functools.lru_cache(maxsize=4096)
+def get_nearest_character_block(r, g, b):
+    return _nearest_from_indices_hsv(r, g, b, _CHARACTER_INDICES)
 
 
 @functools.lru_cache(maxsize=4096)

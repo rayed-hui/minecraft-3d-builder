@@ -7,7 +7,8 @@ import subprocess
 import tempfile
 import string
 import colorsys
-from collections import deque
+import re
+from collections import Counter, deque
 import numpy
 from PIL import Image
 
@@ -367,11 +368,21 @@ def _read_gltf_accessor(gltf, accessor_index, buffer_cache):
     stride = buffer_view.byteStride or item_size
     start_offset = (buffer_view.byteOffset or 0) + (accessor.byteOffset or 0)
 
-    array = numpy.empty((accessor.count, component_count), dtype=component_dtype)
-    for index in range(accessor.count):
-        start = start_offset + index * stride
-        chunk = raw[start:start + item_size]
-        array[index] = numpy.frombuffer(chunk, dtype=component_dtype, count=component_count)
+    if stride == item_size:
+        array = numpy.frombuffer(
+            raw,
+            dtype=component_dtype,
+            count=accessor.count * component_count,
+            offset=start_offset,
+        ).reshape((accessor.count, component_count))
+    else:
+        array = numpy.ndarray(
+            shape=(accessor.count, component_count),
+            dtype=component_dtype,
+            buffer=raw,
+            offset=start_offset,
+            strides=(stride, component_dtype.itemsize),
+        ).copy()
 
     if accessor.normalized:
         array = array.astype(numpy.float32)
@@ -415,6 +426,24 @@ def _load_gltf_image(gltf, image_index, glb_path, buffer_cache, image_cache):
     return image
 
 
+def _downsample_triangle_indices(indices, target_triangles):
+    triangle_count = len(indices) // 3
+    if triangle_count <= target_triangles or target_triangles <= 0:
+        return indices
+    tri_view = indices[: triangle_count * 3].reshape((-1, 3))
+    step = max(1, int(math.ceil(triangle_count / float(target_triangles))))
+    return tri_view[::step].reshape(-1)
+
+
+def _remap_indexed_primitive(positions, indices, uvs=None):
+    if len(indices) == 0:
+        return positions[:0], indices, uvs[:0] if uvs is not None else None
+    used, inverse = numpy.unique(indices, return_inverse=True)
+    remapped_positions = positions[used]
+    remapped_uvs = uvs[used] if uvs is not None and len(uvs) == len(positions) else uvs
+    return remapped_positions, inverse.astype(numpy.int64, copy=False), remapped_uvs
+
+
 def _sample_texture_average(texture_image, uvs, triangle, factor):
     barycentric_samples = (
         (1 / 3, 1 / 3, 1 / 3),
@@ -452,34 +481,69 @@ def _sample_texture_average(texture_image, uvs, triangle, factor):
     return int(avg[0]), int(avg[1]), int(avg[2]), int(alpha.mean())
 
 
-def _lift_textured_color(r, g, b):
+def _lift_textured_color(r, g, b, palette_mode="default"):
     h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
     if s > 0.22:
-        v = min(1.0, v * (1.08 + s * 0.18))
-        s = min(1.0, s * 1.08)
+        lift_scale = 1.08 + s * 0.18
+        sat_scale = 1.08
+        if palette_mode == "creature":
+            lift_scale += 0.10
+            sat_scale = 1.16
+        elif palette_mode == "architecture":
+            lift_scale += 0.04
+            sat_scale = 1.10
+        v = min(1.0, v * lift_scale)
+        s = min(1.0, s * sat_scale)
         if 0.08 <= h <= 0.18:
-            v = min(1.0, v * 1.08)
+            v = min(1.0, v * (1.14 if palette_mode == "creature" else 1.08))
     rr, gg, bb = colorsys.hsv_to_rgb(h, s, v)
     return int(rr * 255), int(gg * 255), int(bb * 255)
 
 
-def _sample_material_block(gltf, material_index, glb_path, uvs, triangle, buffer_cache, image_cache, material_cache, fast_mode=False):
+def _palette_block_from_rgb(r, g, b, palette_mode):
     from color_map import (
-        get_nearest_block,
-        get_nearest_emissive_block,
+        get_nearest_architecture_block,
+        get_nearest_character_block,
+        get_nearest_creature_block,
         get_nearest_model_block,
+    )
+
+    if palette_mode == "creature":
+        return get_nearest_creature_block(r, g, b)
+    if palette_mode == "character":
+        return get_nearest_character_block(r, g, b)
+    if palette_mode == "architecture":
+        return get_nearest_architecture_block(r, g, b)
+    return get_nearest_model_block(r, g, b)
+
+
+def _sample_material_block(
+    gltf,
+    material_index,
+    glb_path,
+    uvs,
+    triangle,
+    buffer_cache,
+    image_cache,
+    material_cache,
+    fast_mode=False,
+    palette_mode="default",
+):
+    from color_map import (
+        get_nearest_emissive_block,
         get_nearest_transparent_block,
     )
 
     cache_key = None
     if uvs is None or len(uvs) == 0:
-        cache_key = ("material", material_index)
+        cache_key = ("material", material_index, palette_mode)
     elif fast_mode:
         tri_uv = uvs[list(triangle)]
         uv_center = tri_uv.mean(axis=0)
         cache_key = (
             "uv",
             material_index,
+            palette_mode,
             int(max(0, min(31, uv_center[0] * 32))),
             int(max(0, min(31, uv_center[1] * 32))),
         )
@@ -499,6 +563,7 @@ def _sample_material_block(gltf, material_index, glb_path, uvs, triangle, buffer
 
     prefers_transparent = any(token in material_name for token in ("window", "glass", "windscreen", "windshield", "screen"))
     prefers_emissive = any(token in material_name for token in ("light", "lamp", "head", "tail"))
+    transparent_alpha_threshold = 96 if palette_mode == "creature" else 72 if palette_mode == "character" else 110
 
     if pbr and pbr.baseColorTexture and uvs is not None and len(uvs):
         texture_index = pbr.baseColorTexture.index
@@ -509,7 +574,7 @@ def _sample_material_block(gltf, material_index, glb_path, uvs, triangle, buffer
             if sampled is None:
                 return None
             r, g, b, a = sampled
-            if prefers_transparent or a < 110:
+            if prefers_transparent or a < transparent_alpha_threshold:
                 block_name = get_nearest_transparent_block(r, g, b)
                 if cache_key is not None:
                     material_cache[cache_key] = block_name
@@ -519,8 +584,8 @@ def _sample_material_block(gltf, material_index, glb_path, uvs, triangle, buffer
                 if cache_key is not None:
                     material_cache[cache_key] = block_name
                 return block_name
-            r, g, b = _lift_textured_color(r, g, b)
-            block_name = get_nearest_model_block(r, g, b)
+            r, g, b = _lift_textured_color(r, g, b, palette_mode=palette_mode)
+            block_name = _palette_block_from_rgb(r, g, b, palette_mode)
             if cache_key is not None:
                 material_cache[cache_key] = block_name
             return block_name
@@ -533,13 +598,13 @@ def _sample_material_block(gltf, material_index, glb_path, uvs, triangle, buffer
     elif prefers_emissive:
         block_name = get_nearest_emissive_block(r, g, b)
     else:
-        block_name = get_nearest_model_block(r, g, b)
+        block_name = _palette_block_from_rgb(r, g, b, palette_mode)
     if cache_key is not None:
         material_cache[cache_key] = block_name
     return block_name
 
 
-def load_glb_geometry(glb_path, fast_mode=False):
+def load_glb_geometry(glb_path, fast_mode=False, progress_callback=None, palette_mode="default"):
     from pygltflib import GLTF2
 
     gltf = GLTF2().load(glb_path)
@@ -549,14 +614,26 @@ def load_glb_geometry(glb_path, fast_mode=False):
     scene_index = gltf.scene if gltf.scene is not None else 0
     scene = gltf.scenes[scene_index]
 
-    vertices = []
-    triangles = []
+    vertex_chunks = []
+    triangle_chunks = []
     triangle_blocks = []
     buffer_cache = {}
     image_cache = {}
     material_cache = {}
+    primitive_count = sum(len(mesh.primitives or []) for mesh in gltf.meshes or [])
+    processed_primitives = 0
+    primitive_budget = max(360, min(2400, int(120000 / max(1, primitive_count)))) if fast_mode else None
+    vertex_total = 0
+
+    def report(progress, message):
+        if progress_callback is not None:
+            try:
+                progress_callback(progress, message)
+            except Exception:
+                pass
 
     def visit_node(node_index, parent_matrix):
+        nonlocal processed_primitives, vertex_total
         node = gltf.nodes[node_index]
         world_matrix = parent_matrix @ _node_transform_matrix(node)
 
@@ -581,25 +658,37 @@ def load_glb_geometry(glb_path, fast_mode=False):
                 if getattr(primitive.attributes, "TEXCOORD_0", None) is not None:
                     uvs = _read_gltf_accessor(gltf, primitive.attributes.TEXCOORD_0, buffer_cache).astype(numpy.float32)
 
-                base_index = len(vertices)
-                vertices.extend(tuple(map(float, pos)) for pos in positions)
+                if fast_mode:
+                    indices = _downsample_triangle_indices(indices, target_triangles=primitive_budget)
+                    positions, indices, uvs = _remap_indexed_primitive(positions, indices, uvs)
 
-                for i in range(0, len(indices) - 2, 3):
-                    tri = (int(indices[i]), int(indices[i + 1]), int(indices[i + 2]))
-                    triangles.append((base_index + tri[0], base_index + tri[1], base_index + tri[2]))
+                base_index = vertex_total
+                vertex_chunks.append(positions.astype(numpy.float32, copy=False))
+                vertex_total += len(positions)
+
+                local_tri_array = indices[: (len(indices) // 3) * 3].reshape((-1, 3)).astype(numpy.int64, copy=False)
+                if len(local_tri_array):
+                    triangle_chunks.append(local_tri_array + base_index)
+
+                for tri in local_tri_array:
                     triangle_blocks.append(
                         _sample_material_block(
                             gltf,
                             primitive.material,
                             glb_path,
                             uvs,
-                            tri,
+                            (int(tri[0]), int(tri[1]), int(tri[2])),
                             buffer_cache,
                             image_cache,
                             material_cache,
                             fast_mode=fast_mode,
+                            palette_mode=palette_mode,
                         )
                     )
+
+                processed_primitives += 1
+                if primitive_count:
+                    report(processed_primitives / primitive_count, "Loading geometry...")
 
         for child_index in getattr(node, "children", []) or []:
             visit_node(child_index, world_matrix)
@@ -608,53 +697,32 @@ def load_glb_geometry(glb_path, fast_mode=False):
     for root_index in scene.nodes or []:
         visit_node(root_index, identity)
 
-    if not vertices or not triangles:
+    if not vertex_chunks or not triangle_chunks:
         raise RuntimeError("The GLB/GLTF scene did not produce any triangles.")
 
+    vertices = numpy.concatenate(vertex_chunks, axis=0)
+    triangles = numpy.concatenate(triangle_chunks, axis=0)
     return vertices, triangles, triangle_blocks
 
 
 def _normalize_vertices(vertices, resolution):
-    xs = [vertex[0] for vertex in vertices]
-    ys = [vertex[1] for vertex in vertices]
-    zs = [vertex[2] for vertex in vertices]
+    vertices = numpy.asarray(vertices, dtype=numpy.float32)
+    if vertices.ndim != 2 or vertices.shape[1] != 3:
+        raise RuntimeError("The model geometry could not be normalized.")
 
-    min_x, max_x = min(xs), max(xs)
-    min_y, max_y = min(ys), max(ys)
-    min_z, max_z = min(zs), max(zs)
-
-    size_x = max_x - min_x
-    size_y = max_y - min_y
-    size_z = max_z - min_z
+    mins = vertices.min(axis=0)
+    maxs = vertices.max(axis=0)
+    size_x, size_y, size_z = (maxs - mins).tolist()
     max_size = max(size_x, size_y, size_z)
     if max_size == 0:
         raise RuntimeError("The model has zero size and cannot be voxelized.")
 
     target_span = max(1.0, resolution - 3)
     scale = target_span / max_size
-
-    normalized = []
-    for x, y, z in vertices:
-        normalized.append(
-            (
-                (x - min_x) * scale + 1,
-                (y - min_y) * scale + 1,
-                (z - min_z) * scale + 1,
-            )
-        )
-
-    max_x_voxel = max(vertex[0] for vertex in normalized)
-    max_y_voxel = max(vertex[1] for vertex in normalized)
-    max_z_voxel = max(vertex[2] for vertex in normalized)
-
-    offset_x = ((resolution - 1) - max_x_voxel) / 2
-    offset_y = ((resolution - 1) - max_y_voxel) / 2
-    offset_z = ((resolution - 1) - max_z_voxel) / 2
-
-    return [
-        (x + offset_x, y + offset_y, z + offset_z)
-        for x, y, z in normalized
-    ]
+    normalized = (vertices - mins) * scale + 1.0
+    max_voxels = normalized.max(axis=0)
+    offsets = ((resolution - 1) - max_voxels) / 2.0
+    return normalized + offsets
 
 def _mark_voxel(grid, blocks_grid, size, x, y, z, block):
     ix = int(round(x))
@@ -663,6 +731,15 @@ def _mark_voxel(grid, blocks_grid, size, x, y, z, block):
     if 0 <= ix < size and 0 <= iy < size and 0 <= iz < size:
         grid[ix, iy, iz] = True
         blocks_grid[ix, iy, iz] = block
+
+
+def _mark_voxel_sparse(voxels, size, x, y, z, block):
+    ix = int(round(x))
+    iy = int(round(y))
+    iz = int(round(z))
+    if 0 <= ix < size and 0 <= iy < size and 0 <= iz < size:
+        voxels[(ix, iy, iz)] = block
+
 
 def _rasterize_triangle(grid, blocks_grid, size, vertices, block):
     v1, v2, v3 = vertices
@@ -710,6 +787,55 @@ def _rasterize_triangle(grid, blocks_grid, size, vertices, block):
         idx_tuple = tuple(final_coords.T)
         grid[idx_tuple] = True
         blocks_grid[idx_tuple] = block
+
+
+def _rasterize_triangle_sparse(voxels, size, vertices, block):
+    v1, v2, v3 = vertices
+    edge_lengths = (
+        math.dist(v1, v2),
+        math.dist(v2, v3),
+        math.dist(v3, v1),
+    )
+    max_edge = max(edge_lengths)
+
+    if max_edge <= 0.85:
+        centroid = (
+            (v1[0] + v2[0] + v3[0]) / 3.0,
+            (v1[1] + v2[1] + v3[1]) / 3.0,
+            (v1[2] + v2[2] + v3[2]) / 3.0,
+        )
+        _mark_voxel_sparse(voxels, size, *v1, block)
+        _mark_voxel_sparse(voxels, size, *v2, block)
+        _mark_voxel_sparse(voxels, size, *v3, block)
+        _mark_voxel_sparse(voxels, size, *centroid, block)
+        return
+
+    if size >= 384:
+        steps = min(20, max(2, int(math.ceil(max_edge * 0.95))))
+    elif size >= 256:
+        steps = min(28, max(2, int(math.ceil(max_edge * 1.10))))
+    else:
+        steps = min(36, max(3, int(math.ceil(max_edge * 1.35))))
+
+    points = numpy.arange(steps + 1)
+    i, j = numpy.meshgrid(points, points, indexing="ij")
+    mask = (i + j) <= steps
+
+    a = i[mask] / steps
+    b = j[mask] / steps
+    c = 1.0 - a - b
+
+    v1_arr = numpy.array(v1)
+    v2_arr = numpy.array(v2)
+    v3_arr = numpy.array(v3)
+
+    coords = numpy.outer(a, v1_arr) + numpy.outer(b, v2_arr) + numpy.outer(c, v3_arr)
+    coords = numpy.around(coords).astype(numpy.int32)
+
+    valid = (coords >= 0) & (coords < size)
+    final_coords = coords[valid.all(axis=1)]
+    for x, y, z in final_coords:
+        voxels[(int(x), int(y), int(z))] = block
 
 def _fill_interior(grid, blocks_grid, size, fallback_block):
     try:
@@ -787,8 +913,218 @@ def _should_fill_model_interior(triangle_count, resolution, file_path):
         return False
     return True
 
+
+_ARCHITECTURE_HINT_TOKENS = (
+    "stadium",
+    "castle",
+    "arena",
+    "building",
+    "tower",
+    "fort",
+    "loarre",
+    "temple",
+    "house",
+    "palace",
+)
+_CREATURE_HINT_TOKENS = (
+    "bee",
+    "hornet",
+    "wasp",
+    "insect",
+    "bug",
+    "dragonfly",
+    "butterfly",
+    "spider",
+    "ant",
+    "beetle",
+)
+_CHARACTER_HINT_TOKENS = (
+    "character",
+    "hero",
+    "human",
+    "humanoid",
+    "person",
+    "girl",
+    "woman",
+    "man",
+    "valorant",
+    "reyna",
+    "agent",
+)
+
+
+def _is_architecture_model(file_path):
+    name = os.path.basename(file_path).lower()
+    parts = _filename_hint_tokens(file_path)
+    return any(token in parts for token in _ARCHITECTURE_HINT_TOKENS) or any(token in name for token in _ARCHITECTURE_HINT_TOKENS if "_" in token)
+
+
+def _is_creature_model(file_path):
+    parts = _filename_hint_tokens(file_path)
+    return any(token in parts for token in _CREATURE_HINT_TOKENS)
+
+
+def _is_character_model(file_path):
+    parts = _filename_hint_tokens(file_path)
+    return any(token in parts for token in _CHARACTER_HINT_TOKENS)
+
+
+def _filename_hint_tokens(file_path):
+    stem = os.path.splitext(os.path.basename(file_path).lower())[0]
+    return {part for part in re.split(r"[^a-z0-9]+", stem) if part}
+
+
+def _clean_large_model_block(block_name, architecture_mode=False, creature_mode=False):
+    if "_glazed_terracotta" in block_name:
+        color_name = block_name.replace("minecraft:", "").replace("_glazed_terracotta", "")
+        if color_name:
+            block_name = f"minecraft:{color_name}_concrete"
+    elif block_name.endswith("_terracotta") and block_name != "minecraft:terracotta":
+        block_name = block_name.replace("_terracotta", "_concrete")
+    if block_name.endswith("_wool"):
+        block_name = block_name.replace("_wool", "_concrete")
+
+    if creature_mode:
+        creature_replacements = {
+            "minecraft:granite": "minecraft:brown_concrete",
+            "minecraft:red_sandstone": "minecraft:orange_concrete",
+            "minecraft:sandstone": "minecraft:yellow_concrete",
+            "minecraft:end_stone": "minecraft:yellow_concrete",
+            "minecraft:redstone_block": "minecraft:red_concrete",
+            "minecraft:copper_block": "minecraft:orange_concrete",
+            "minecraft:exposed_copper": "minecraft:yellow_concrete",
+            "minecraft:weathered_copper": "minecraft:lime_concrete",
+            "minecraft:oxidized_copper": "minecraft:cyan_concrete",
+            "minecraft:stone": "minecraft:light_gray_concrete",
+            "minecraft:cobblestone": "minecraft:gray_concrete",
+            "minecraft:andesite": "minecraft:light_gray_concrete",
+        }
+        block_name = creature_replacements.get(block_name, block_name)
+
+    if not architecture_mode:
+        return block_name
+
+    replacements = {
+        "minecraft:moss_block": "minecraft:oak_leaves",
+        "minecraft:grass_block": "minecraft:oak_leaves",
+        "minecraft:podzol": "minecraft:brown_concrete",
+        "minecraft:stone": "minecraft:light_gray_concrete",
+        "minecraft:cobblestone": "minecraft:gray_concrete",
+        "minecraft:andesite": "minecraft:light_gray_concrete",
+        "minecraft:cyan_concrete": "minecraft:light_gray_concrete",
+        "minecraft:cyan_glazed_terracotta": "minecraft:light_gray_concrete",
+        "minecraft:white_stained_glass": "minecraft:white_concrete",
+        "minecraft:light_gray_stained_glass": "minecraft:light_gray_concrete",
+        "minecraft:gray_stained_glass": "minecraft:gray_concrete",
+        "minecraft:black_stained_glass": "minecraft:black_concrete",
+        "minecraft:light_blue_stained_glass": "minecraft:light_blue_concrete",
+        "minecraft:cyan_stained_glass": "minecraft:light_gray_concrete",
+        "minecraft:blue_stained_glass": "minecraft:blue_concrete",
+        "minecraft:brown_stained_glass": "minecraft:brown_concrete",
+    }
+    return replacements.get(block_name, block_name)
+
+
+def _dominant_neighbor_block(voxels, x, y, z, fallback_block):
+    counts = Counter()
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                if dx == 0 and dy == 0 and dz == 0:
+                    continue
+                block = voxels.get((x + dx, y + dy, z + dz))
+                if block is not None:
+                    counts[block] += 1
+    if counts:
+        return counts.most_common(1)[0][0]
+    return fallback_block
+
+
+def _solidify_sparse_voxels(voxels, fallback_block, close_shell=False):
+    if not voxels:
+        return voxels
+
+    coords = numpy.array(list(voxels.keys()), dtype=numpy.int32)
+    mins = coords.min(axis=0)
+    maxs = coords.max(axis=0)
+    shape = tuple((maxs - mins + 1).tolist())
+    volume = int(shape[0] * shape[1] * shape[2])
+    if volume <= 0 or volume > 4_500_000:
+        return voxels
+
+    local = coords - mins
+    grid = numpy.zeros(shape, dtype=bool)
+    grid[tuple(local.T)] = True
+
+    try:
+        from scipy.ndimage import binary_closing, binary_fill_holes
+
+        processed = grid
+        if close_shell:
+            processed = binary_closing(processed, structure=numpy.ones((3, 3, 3), dtype=bool), iterations=1)
+        processed = binary_fill_holes(processed)
+    except Exception:
+        return voxels
+
+    new_coords = numpy.argwhere(processed & ~grid)
+    if len(new_coords) == 0:
+        return voxels
+
+    for lx, ly, lz in new_coords:
+        gx, gy, gz = (mins + numpy.array((lx, ly, lz), dtype=numpy.int32)).tolist()
+        voxels[(gx, gy, gz)] = _dominant_neighbor_block(voxels, gx, gy, gz, fallback_block)
+    return voxels
+
+
+def _smooth_sparse_voxels(voxels, iterations=1, architecture_mode=False):
+    if not voxels:
+        return voxels
+
+    horizontal = (
+        (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1),
+        (1, 0, 1), (1, 0, -1), (-1, 0, 1), (-1, 0, -1),
+    )
+    vertical = ((0, 1, 0), (0, -1, 0))
+    directions = horizontal + vertical
+
+    for _ in range(max(1, iterations)):
+        updates = {}
+        removals = []
+        items = list(voxels.items())
+        for (x, y, z), block in items:
+            counts = Counter()
+            neighbor_count = 0
+            for dx, dy, dz in directions:
+                other = voxels.get((x + dx, y + dy, z + dz))
+                if other is None:
+                    continue
+                neighbor_count += 1
+                counts[other] += 1
+
+            if architecture_mode and neighbor_count <= 1:
+                removals.append((x, y, z))
+                continue
+
+            if not counts:
+                continue
+
+            dominant_block, dominant_count = counts.most_common(1)[0]
+            threshold = 4 if architecture_mode else 5
+            if dominant_block != block and dominant_count >= threshold and dominant_count >= counts[block] + 2:
+                updates[(x, y, z)] = dominant_block
+
+        if not updates and not removals:
+            break
+
+        for key, value in updates.items():
+            voxels[key] = value
+        for key in removals:
+            voxels.pop(key, None)
+
+    return voxels
+
 def process_obj_model(obj_path, resolution, block_name_fallback, stabilize_blocks=True, detail_mode="Auto", progress_callback=None):
-    from color_map import get_nearest_model_block, stabilize_block
+    from color_map import stabilize_block
 
     cleanup_dir = None
     source_path = obj_path
@@ -811,27 +1147,47 @@ def process_obj_model(obj_path, resolution, block_name_fallback, stabilize_block
         detail_mode = detail_mode or "Auto"
         file_size = os.path.getsize(source_path) if os.path.isfile(source_path) else 0
         huge_model_mode = file_size >= 250 * 1024 * 1024
+        requested_resolution = resolution
+        architecture_mode = _is_architecture_model(lower_path)
+        creature_mode = _is_creature_model(lower_path)
+        character_mode = _is_character_model(lower_path)
+        palette_mode = (
+            "creature"
+            if creature_mode
+            else "character"
+            if character_mode
+            else "architecture"
+            if architecture_mode
+            else "default"
+        )
         if detail_mode == "Fast":
             huge_model_mode = True
             if file_size >= 1024 * 1024 * 1024:
-                resolution = min(resolution, 32)
+                resolution = min(resolution, 96)
             elif file_size >= 500 * 1024 * 1024:
-                resolution = min(resolution, 40)
+                resolution = min(resolution, 112)
             else:
-                resolution = min(resolution, 56)
+                resolution = min(resolution, 160)
         elif detail_mode == "Detailed":
             huge_model_mode = file_size >= 700 * 1024 * 1024
         else:
             if file_size >= 1024 * 1024 * 1024:
-                resolution = min(resolution, 40)
+                resolution = min(resolution, 112)
             elif file_size >= 500 * 1024 * 1024:
-                resolution = min(resolution, 48)
+                resolution = min(resolution, 128)
             elif huge_model_mode:
-                resolution = min(resolution, 64)
+                resolution = min(resolution, 192)
 
-        report(0.10, "Loading geometry...")
+        sparse_mode = resolution > 128 or (huge_model_mode and requested_resolution > 128)
+
+        report(0.08, "Loading geometry...")
         if lower_path.endswith((".glb", ".gltf")):
-            vertices, triangles, triangle_blocks = load_glb_geometry(source_path, fast_mode=huge_model_mode)
+            vertices, triangles, triangle_blocks = load_glb_geometry(
+                source_path,
+                fast_mode=huge_model_mode,
+                palette_mode=palette_mode,
+                progress_callback=lambda p, m: report(0.08 + p * 0.16, m),
+            )
             uvs = []
             face_uv_indices = []
             texture_image = None
@@ -842,15 +1198,21 @@ def process_obj_model(obj_path, resolution, block_name_fallback, stabilize_block
             vertices, triangles, uvs, face_uv_indices, texture_image = _load_obj_geometry(source_path)
             triangle_blocks = []
 
-        report(0.16, "Normalizing geometry...")
+        report(0.26, "Normalizing geometry...")
         normalized_vertices = _normalize_vertices(vertices, resolution)
         size = max(4, resolution)
-        grid = numpy.zeros((size, size, size), dtype=bool)
-        blocks_grid = numpy.empty((size, size, size), dtype=object)
+        grid = None
+        blocks_grid = None
+        sparse_voxels = None
+        if sparse_mode:
+            sparse_voxels = {}
+        else:
+            grid = numpy.zeros((size, size, size), dtype=bool)
+            blocks_grid = numpy.empty((size, size, size), dtype=object)
         micro_triangle_cache = set()
         huge_model = huge_model_mode or (len(triangles) > (180000 if detail_mode == "Detailed" else 120000))
         total_triangles = max(1, len(triangles))
-        progress_step = max(128, total_triangles // 180)
+        progress_step = max(64, total_triangles // 240)
 
         for i, face in enumerate(triangles):
             triangle_vertices = (
@@ -877,10 +1239,17 @@ def process_obj_model(obj_path, resolution, block_name_fallback, stabilize_block
                     py = int((1 - avg_v) * height) % height
 
                 r, g, b = texture_image.getpixel((px, py))[:3]
-                block_for_face = get_nearest_model_block(r, g, b)
+                r, g, b = _lift_textured_color(r, g, b, palette_mode=palette_mode)
+                block_for_face = _palette_block_from_rgb(r, g, b, palette_mode)
 
             if stabilize_blocks:
                 block_for_face = stabilize_block(block_for_face)
+            if huge_model or architecture_mode or creature_mode:
+                block_for_face = _clean_large_model_block(
+                    block_for_face,
+                    architecture_mode=architecture_mode,
+                    creature_mode=creature_mode,
+                )
 
             edge_lengths = (
                 math.dist(triangle_vertices[0], triangle_vertices[1]),
@@ -898,32 +1267,67 @@ def process_obj_model(obj_path, resolution, block_name_fallback, stabilize_block
                 if centroid in micro_triangle_cache:
                     continue
                 micro_triangle_cache.add(centroid)
-                _mark_voxel(grid, blocks_grid, size, centroid[0], centroid[1], centroid[2], block_for_face)
+                if sparse_mode:
+                    _mark_voxel_sparse(sparse_voxels, size, centroid[0], centroid[1], centroid[2], block_for_face)
+                else:
+                    _mark_voxel(grid, blocks_grid, size, centroid[0], centroid[1], centroid[2], block_for_face)
                 continue
 
-            _rasterize_triangle(grid, blocks_grid, size, triangle_vertices, block_for_face)
+            if sparse_mode:
+                _rasterize_triangle_sparse(sparse_voxels, size, triangle_vertices, block_for_face)
+            else:
+                _rasterize_triangle(grid, blocks_grid, size, triangle_vertices, block_for_face)
 
             if i == total_triangles - 1 or i % progress_step == 0:
-                report(0.18 + (0.68 * ((i + 1) / total_triangles)), "Voxelizing model...")
+                report(0.30 + (0.58 * ((i + 1) / total_triangles)), "Voxelizing model...")
 
         fallback_block = stabilize_block(block_name_fallback) if stabilize_blocks else block_name_fallback
         report(0.90, "Optimizing voxels...")
-        if detail_mode != "Fast" and _should_fill_model_interior(len(triangles), resolution, lower_path):
+        if sparse_mode:
+            if character_mode or (not huge_model and resolution <= 320):
+                report(0.92, "Solidifying model shell...")
+                _solidify_sparse_voxels(
+                    sparse_voxels,
+                    fallback_block,
+                    close_shell=character_mode,
+                )
+            if len(sparse_voxels) >= 12000:
+                report(0.93, "Smoothing large model...")
+                _smooth_sparse_voxels(
+                    sparse_voxels,
+                    iterations=2 if architecture_mode else 1,
+                    architecture_mode=architecture_mode,
+                )
+            placements = [
+                (x, y, z, block or fallback_block)
+                for (x, y, z), block in sparse_voxels.items()
+            ]
+        elif detail_mode != "Fast" and _should_fill_model_interior(len(triangles), resolution, lower_path):
             _fill_interior(grid, blocks_grid, size, fallback_block)
+            report(0.97, "Finalizing blocks...")
+            coords = numpy.argwhere(grid)
+            placements = [
+                (
+                    int(x),
+                    int(y),
+                    int(z),
+                    blocks_grid[x, y, z] or fallback_block,
+                )
+                for x, y, z in coords
+            ]
         else:
             _deduplicate_surface_voxels(grid, blocks_grid)
-
-        report(0.97, "Finalizing blocks...")
-        coords = numpy.argwhere(grid)
-        placements = [
-            (
-                int(x),
-                int(y),
-                int(z),
-                blocks_grid[x, y, z] or fallback_block,
-            )
-            for x, y, z in coords
-        ]
+            report(0.97, "Finalizing blocks...")
+            coords = numpy.argwhere(grid)
+            placements = [
+                (
+                    int(x),
+                    int(y),
+                    int(z),
+                    blocks_grid[x, y, z] or fallback_block,
+                )
+                for x, y, z in coords
+            ]
 
         if not placements:
             raise RuntimeError("The model produced no voxels at this size.")
